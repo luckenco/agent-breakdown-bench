@@ -318,25 +318,49 @@ fn opencode_isolates_corrupt_db_from_healthy_db() {
 }
 
 #[test]
+fn model_switch_preserves_prior_days_and_idle_models() {
+    use crate::aggregate::build_ranges;
+    use crate::model::{GroupMode, SessionRecord};
+
+    let today = today_local();
+    let first = day_key_from_date(today - chrono::Duration::days(7));
+    let last = day_key_from_date(today);
+    let mut session = SessionRecord::new(Harness::Omp, first);
+    session.add(first, "one", 1, 100, 0.25);
+    session.add(last, "one", 2, 200, 0.5);
+    session.add(last, "two", 3, 300, 1.0);
+    session.add(last, "one", 1, 10, 0.125);
+    session.note_model("idle");
+
+    let sessions = [session];
+    let by_model = build_ranges(&sessions, today, "all", GroupMode::Model);
+    let month = &by_model[&30];
+    assert_eq!(month.sessions, 1);
+    assert_eq!(month.group_sessions["idle"], 1);
+    assert!(!month.group_messages.contains_key("idle"));
+    assert_eq!(month.group_sessions["one"], 1);
+    assert_eq!(month.group_tokens["one"], 310);
+    assert_eq!(month.group_cost["two"], 1.0);
+    let week = &by_model[&7];
+    assert!(week.group_sessions.is_empty());
+    assert_eq!(week.group_tokens["one"], 210);
+    assert_eq!(week.group_cost["one"], 0.625);
+    assert_eq!(week.days.last().unwrap().messages_by_key["two"], 3);
+    let by_harness = build_ranges(&sessions, today, "all", GroupMode::Harness);
+    assert_eq!(by_harness[&7].group_tokens["omp"], 510);
+    assert_eq!(by_harness[&30].group_cost["omp"], 1.875);
+}
+
+#[test]
 fn tui_app_navigation_drilldown_and_render_sizes() {
-    use crate::model::{DayActivity, GroupMode, SessionRecord};
+    use crate::model::{GroupMode, SessionRecord};
     use crate::tui::{app::App, render_once_snapshot};
-    use std::collections::HashSet;
 
     let today = today_local();
     let dk = day_key_from_date(today);
-    let mut act = DayActivity::default();
-    act.add("openai/gpt-6.2-sol", 4, 1500, 0.42);
-    let mut activity_by_day = HashMap::new();
-    activity_by_day.insert(dk, act);
-    let mut models_used = HashSet::new();
-    models_used.insert("openai/gpt-6.2-sol".to_string());
-    let sessions = vec![SessionRecord {
-        harness: Harness::Pi,
-        start_day: dk,
-        models_used,
-        activity_by_day,
-    }];
+    let mut session = SessionRecord::new(Harness::Pi, dk);
+    session.add(dk, "openai/gpt-6.2-sol", 4, 1500, 0.42);
+    let sessions = vec![session];
 
     let mut app = App::new(sessions.clone(), today, None, 1, 0, "all".into(), GroupMode::Harness, 12.3);
     assert_eq!(app.current_days(), 30);

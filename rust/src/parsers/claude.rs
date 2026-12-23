@@ -1,6 +1,6 @@
 use crate::cache::{CachedClaudeAssistant, CachedClaudeFile, CachedClaudeUser};
 use crate::model::{
-    day_key_from_rfc3339, hash_key_128, model_key_from_parts, DayActivity, DayKey, Harness,
+    day_key_from_rfc3339, hash_key_128, model_key_from_parts, DayKey, Harness,
     SessionRecord,
 };
 use crate::parsers::json::{project, Object};
@@ -90,8 +90,7 @@ pub fn parse_claude(
             .map(String::as_str)
             .unwrap_or("anthropic/claude");
 
-        let mut models_used = HashSet::new();
-        let mut activity_by_day: HashMap<DayKey, DayActivity> = HashMap::new();
+        let mut session = SessionRecord::new(Harness::Claude, start_day);
 
         for a in &cf.assistant_entries {
             if !seen_assistant_ids.insert(a.msg_id_hash) {
@@ -100,33 +99,19 @@ pub fn parse_claude(
             let Some(mk) = cf.models.get(a.model_idx as usize) else {
                 continue;
             };
-            models_used.insert(mk.clone());
-            activity_by_day
-                .entry(a.day)
-                .or_default()
-                .add(mk, 1, a.tokens, a.cost);
+            session.add(a.day, mk, 1, a.tokens, a.cost);
         }
 
         for u in &cf.user_entries {
             if !seen_user_keys.insert(u.user_key_hash) {
                 continue;
             }
-            models_used.insert(fallback_model.to_string());
-            activity_by_day
-                .entry(u.day)
-                .or_default()
-                .add(fallback_model, 1, 0, 0.0);
+            session.add(u.day, fallback_model, 1, 0, 0.0);
         }
 
-        if activity_by_day.is_empty() {
-            continue;
+        if !session.activity_by_day.is_empty() {
+            sessions.push(session);
         }
-        sessions.push(SessionRecord {
-            harness: Harness::Claude,
-            start_day,
-            models_used,
-            activity_by_day,
-        });
     }
 
     (sessions, dirty)

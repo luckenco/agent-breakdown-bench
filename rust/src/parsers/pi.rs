@@ -1,6 +1,6 @@
 use crate::cache::{CachedPiEvent, CachedPiFile};
 use crate::model::{
-    day_key_from_rfc3339, hash_key_128, model_key_from_parts, DayActivity, DayKey, Harness,
+    day_key_from_rfc3339, hash_key_128, model_key_from_parts, DayKey, Harness,
     SessionRecord,
 };
 use crate::parsers::json::{project, Object};
@@ -96,13 +96,12 @@ pub fn parse_pi_family(
             continue;
         };
 
-        let mut models_used = HashSet::new();
+        let mut session = SessionRecord::new(harness, start_day);
         for &idx in &cf.model_change_models {
             if let Some(m) = cf.models.get(idx as usize) {
-                models_used.insert(m.clone());
+                session.note_model(m);
             }
         }
-        let mut activity_by_day: HashMap<DayKey, DayActivity> = HashMap::new();
         let mut skip_children = false;
 
         for ev in &cf.events {
@@ -121,26 +120,14 @@ pub fn parse_pi_family(
             let Some(mk) = cf.models.get(ev.model_idx as usize) else {
                 continue;
             };
-            models_used.insert(mk.clone());
-            if ev.msgs == 0 && ev.tokens == 0 && ev.cost == 0.0 {
-                continue;
-            }
-            if ev.day > 0 {
-                activity_by_day.entry(ev.day).or_default().add(
-                    mk,
-                    ev.msgs as u64,
-                    ev.tokens,
-                    ev.cost,
-                );
+            if ev.day > 0 && (ev.msgs != 0 || ev.tokens != 0 || ev.cost != 0.0) {
+                session.add(ev.day, mk, ev.msgs as u64, ev.tokens, ev.cost);
+            } else {
+                session.note_model(mk);
             }
         }
 
-        sessions.push(SessionRecord {
-            harness,
-            start_day,
-            models_used,
-            activity_by_day,
-        });
+        sessions.push(session);
     }
 
     (sessions, dirty)

@@ -2,7 +2,7 @@ use crate::cache::{
     CachedCodexDb, CachedCodexHistory, CachedCodexRollout, CachedCodexThread,
 };
 use crate::model::{
-    day_key_from_epoch_ms, model_key_from_parts, DayActivity, DayKey, Harness, SessionRecord,
+    day_key_from_epoch_ms, model_key_from_parts, DayKey, Harness, SessionRecord,
 };
 use crate::parsers::json::{project, Object};
 use crate::parsers::{
@@ -199,9 +199,8 @@ pub fn parse_codex(
         };
 
         let thread_cost = estimate_codex_thread_cost(&thread, split_opt, pricing);
-        let mut activity_by_day: HashMap<DayKey, DayActivity> = HashMap::new();
-        let mut models_used = HashSet::new();
-        models_used.insert(thread.model_key.clone());
+        let mut session = SessionRecord::new(Harness::Codex, start_day);
+        session.note_model(&thread.model_key);
 
         if let Some(prompt_times) = prompts_by_session.get(&thread.id) {
             if !prompt_times.is_empty() {
@@ -214,7 +213,8 @@ pub fn parse_codex(
                 let total_prompts = prompt_times.len() as f64;
                 for (dk, count) in per_day_counts {
                     let frac = count as f64 / total_prompts;
-                    activity_by_day.entry(dk).or_default().add(
+                    session.add(
+                        dk,
                         &thread.model_key,
                         count * 2,
                         (thread.tokens_used * frac).round() as u64,
@@ -224,7 +224,8 @@ pub fn parse_codex(
             }
         } else {
             let msg_count = if thread.tokens_used > 0.0 { 2 } else { 0 };
-            activity_by_day.entry(start_day).or_default().add(
+            session.add(
+                start_day,
                 &thread.model_key,
                 msg_count,
                 thread.tokens_used.round() as u64,
@@ -232,12 +233,7 @@ pub fn parse_codex(
             );
         }
 
-        sessions.push(SessionRecord {
-            harness: Harness::Codex,
-            start_day,
-            models_used,
-            activity_by_day,
-        });
+        sessions.push(session);
     }
 
     (sessions, dirty)

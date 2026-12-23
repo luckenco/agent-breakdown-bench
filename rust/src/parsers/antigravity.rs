@@ -1,5 +1,5 @@
 use crate::cache::CachedSessionFile;
-use crate::model::{day_key_from_rfc3339, DayActivity, DayKey, Harness, SessionRecord};
+use crate::model::{day_key_from_rfc3339, DayKey, Harness, SessionRecord};
 use crate::parsers::json::project;
 use crate::parsers::{file_stamp, for_each_line_bytes, has_unicode_escape, stamp_day_key};
 use crate::pricing::PricingCatalog;
@@ -227,28 +227,18 @@ fn parse_single_antigravity_file(
     }
 
     let fallback_model = last_model.unwrap_or_else(|| "antigravity/unknown".to_string());
-    let mut models_used = HashSet::new();
-    let mut activity_by_day: HashMap<DayKey, DayActivity> = HashMap::new();
+    let mut session = SessionRecord::new(Harness::Antigravity, start_day);
 
     for turn in raw_turns {
         let mk = turn.model.as_deref().unwrap_or(&fallback_model);
-        models_used.insert(mk.to_string());
         let cost = if turn.tok > 0.0 {
             pricing.estimate_api_cost(mk, turn.in_tok, turn.cache_tok, 0.0, turn.out_tok, true)
         } else {
             0.0
         };
         let d = turn.day.unwrap_or(start_day);
-        activity_by_day
-            .entry(d)
-            .or_default()
-            .add(mk, 1, turn.tok.round() as u64, cost);
+        session.add(d, mk, 1, turn.tok.round() as u64, cost);
     }
 
-    Some(Some(SessionRecord {
-        harness: Harness::Antigravity,
-        start_day,
-        models_used,
-        activity_by_day,
-    }))
+    Some(Some(session))
 }

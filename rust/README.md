@@ -45,6 +45,6 @@ Options:
 
 ## Cache & Pricing
 
-- Binary cache stored at `$XDG_CACHE_HOME/agent-breakdown-tui/cache-v2.bin` (default `~/.cache/agent-breakdown-tui/cache-v2.bin`) with magic header, schema version, 64-bit payload checksum, exact length check, `TZ` + `/etc/localtime` fingerprint, and resolved pricing catalog fingerprint.
+- Binary cache stored at `$XDG_CACHE_HOME/agent-breakdown-tui/cache-v3.bin` (default `~/.cache/agent-breakdown-tui/cache-v3.bin`) with magic header, schema version, 64-bit payload checksum, exact length check, `TZ` + `/etc/localtime` fingerprint, and resolved pricing catalog fingerprint.
 - Keyed on `(path, mtime_nanos, size)` for JSONL/zst files and `(db_mtime, db_size, wal_mtime, wal_size)` for SQLite databases; never caches failed reads or corrupt SQLite queries, and evicts stale entries on failed reparses.
 - Overlays built-in fallback API pricing rates with `@earendil-works/pi-ai` provider JSON catalogs (skipping `$0` subscription wrappers), honoring `preserve_order` first-wins precedence and tiered pricing (`allow_tiers=false` for Codex).

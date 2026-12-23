@@ -1,6 +1,6 @@
 use crate::model::{
-    add_finite_cost, day_key_from_date, weighted_mix, DayKey, GroupMode, Harness, Metric, Rgb,
-    SessionRecord, EMPTY_CELL, OTHER_RGB, PALETTE, RANGE_DAYS,
+    add_finite_cost, day_key_from_date, weighted_mix, DayActivity, DayKey, GroupMode, Harness, Metric,
+    Rgb, SessionModels, SessionRecord, EMPTY_CELL, OTHER_RGB, PALETTE, RANGE_DAYS,
 };
 use chrono::{Duration, NaiveDate};
 use std::collections::{HashMap, HashSet};
@@ -84,6 +84,33 @@ impl RangeData {
         }
     }
 
+    fn count_session(&mut self, idx: usize, key: &str) {
+        *self.days[idx].sessions_by_key.entry(key.to_owned()).or_default() += 1;
+        *self.group_sessions.entry(key.to_owned()).or_default() += 1;
+    }
+
+    fn add_group(&mut self, idx: usize, key: &str, act: &DayActivity) {
+        let day = &mut self.days[idx];
+        if act.messages > 0 {
+            let e = day.messages_by_key.entry(key.to_owned()).or_default();
+            *e = e.saturating_add(act.messages);
+            let ge = self.group_messages.entry(key.to_owned()).or_default();
+            *ge = ge.saturating_add(act.messages);
+        }
+        if act.tokens > 0 {
+            let e = day.tokens_by_key.entry(key.to_owned()).or_default();
+            *e = e.saturating_add(act.tokens);
+            let ge = self.group_tokens.entry(key.to_owned()).or_default();
+            *ge = ge.saturating_add(act.tokens);
+        }
+        if act.total_cost.is_finite() && act.total_cost > 0.0 {
+            let e = day.cost_by_key.entry(key.to_owned()).or_default();
+            add_finite_cost(e, act.total_cost);
+            let ge = self.group_cost.entry(key.to_owned()).or_default();
+            add_finite_cost(ge, act.total_cost);
+        }
+    }
+
     pub fn group_values(&self, kind: Metric) -> (Vec<(String, f64)>, f64) {
         let (items, total) = match kind {
             Metric::Cost => (
@@ -159,19 +186,19 @@ pub fn build_ranges(
             }
         }
 
+        let (single, multiple) = match (group_mode, &session.models) {
+            (GroupMode::Harness, _) => (Some(h_str), None),
+            (_, SessionModels::Single(key)) => (Some(key.as_str()), None),
+            (_, SessionModels::Multiple(models)) => (None, Some(models)),
+            (_, SessionModels::Empty) => (None, None),
+        };
         for range in ranges.values_mut() {
-            if let Some(&idx) = range.day_idx_by_key.get(&session.start_day) {
+            let start_idx = range.day_idx_by_key.get(&session.start_day).copied();
+            if let Some(idx) = start_idx {
                 range.sessions += 1;
-                let day = &mut range.days[idx];
-                day.sessions += 1;
-                if group_mode == GroupMode::Harness {
-                    *day.sessions_by_key.entry(h_str.to_string()).or_insert(0) += 1;
-                    *range.group_sessions.entry(h_str.to_string()).or_insert(0) += 1;
-                } else {
-                    for mk in &session.models_used {
-                        *day.sessions_by_key.entry(mk.clone()).or_insert(0) += 1;
-                        *range.group_sessions.entry(mk.clone()).or_insert(0) += 1;
-                    }
+                range.days[idx].sessions += 1;
+                if let Some(key) = single {
+                    range.count_session(idx, key);
                 }
             }
 
@@ -187,44 +214,19 @@ pub fn build_ranges(
                 day.tokens = day.tokens.saturating_add(act.tokens);
                 add_finite_cost(&mut day.total_cost, act.total_cost);
 
-                if group_mode == GroupMode::Harness {
-                    if act.messages > 0 {
-                        let e = day.messages_by_key.entry(h_str.to_string()).or_insert(0);
-                        *e = e.saturating_add(act.messages);
-                        let ge = range.group_messages.entry(h_str.to_string()).or_insert(0);
-                        *ge = ge.saturating_add(act.messages);
+                if let Some(key) = single {
+                    range.add_group(idx, key, act);
+                }
+            }
+
+            if let Some(models) = multiple {
+                for (key, days) in models {
+                    if let Some(idx) = start_idx {
+                        range.count_session(idx, key);
                     }
-                    if act.tokens > 0 {
-                        let e = day.tokens_by_key.entry(h_str.to_string()).or_insert(0);
-                        *e = e.saturating_add(act.tokens);
-                        let ge = range.group_tokens.entry(h_str.to_string()).or_insert(0);
-                        *ge = ge.saturating_add(act.tokens);
-                    }
-                    if act.total_cost.is_finite() && act.total_cost > 0.0 {
-                        let e = day.cost_by_key.entry(h_str.to_string()).or_insert(0.0);
-                        add_finite_cost(e, act.total_cost);
-                        let ge = range.group_cost.entry(h_str.to_string()).or_insert(0.0);
-                        add_finite_cost(ge, act.total_cost);
-                    }
-                } else {
-                    for (mk, &n) in &act.messages_by_model {
-                        let e = day.messages_by_key.entry(mk.clone()).or_insert(0);
-                        *e = e.saturating_add(n);
-                        let ge = range.group_messages.entry(mk.clone()).or_insert(0);
-                        *ge = ge.saturating_add(n);
-                    }
-                    for (mk, &n) in &act.tokens_by_model {
-                        let e = day.tokens_by_key.entry(mk.clone()).or_insert(0);
-                        *e = e.saturating_add(n);
-                        let ge = range.group_tokens.entry(mk.clone()).or_insert(0);
-                        *ge = ge.saturating_add(n);
-                    }
-                    for (mk, &c) in &act.cost_by_model {
-                        if c.is_finite() && c > 0.0 {
-                            let e = day.cost_by_key.entry(mk.clone()).or_insert(0.0);
-                            add_finite_cost(e, c);
-                            let ge = range.group_cost.entry(mk.clone()).or_insert(0.0);
-                            add_finite_cost(ge, c);
+                    for (&dk, act) in days {
+                        if let Some(&idx) = range.day_idx_by_key.get(&dk) {
+                            range.add_group(idx, key, act);
                         }
                     }
                 }

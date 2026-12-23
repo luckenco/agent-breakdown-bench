@@ -1,6 +1,6 @@
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[allow(dead_code)]
 pub const HARNESS_ORDER: [&str; 6] = ["pi", "codex", "antigravity", "claude", "omp", "opencode"];
@@ -271,51 +271,84 @@ pub fn model_key_from_parts(provider: Option<&str>, model: Option<&str>) -> Opti
     Some(out)
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct DayActivity {
     pub messages: u64,
     pub tokens: u64,
     pub total_cost: f64,
-    pub cost_by_model: HashMap<String, f64>,
-    pub messages_by_model: HashMap<String, u64>,
-    pub tokens_by_model: HashMap<String, u64>,
 }
 
 impl DayActivity {
-    pub fn add(&mut self, model_key: &str, msg_delta: u64, tok_delta: u64, cost_delta: f64) {
-        if msg_delta > 0 {
-            self.messages = self.messages.saturating_add(msg_delta);
-            let slot = self
-                .messages_by_model
-                .entry(model_key.to_string())
-                .or_insert(0);
-            *slot = slot.saturating_add(msg_delta);
-        }
-        if tok_delta > 0 {
-            self.tokens = self.tokens.saturating_add(tok_delta);
-            let slot = self
-                .tokens_by_model
-                .entry(model_key.to_string())
-                .or_insert(0);
-            *slot = slot.saturating_add(tok_delta);
-        }
-        if cost_delta.is_finite() && cost_delta > 0.0 {
-            add_finite_cost(&mut self.total_cost, cost_delta);
-            let slot = self
-                .cost_by_model
-                .entry(model_key.to_string())
-                .or_insert(0.0);
-            add_finite_cost(slot, cost_delta);
-        }
+    fn add(&mut self, delta: Self) {
+        self.messages = self.messages.saturating_add(delta.messages);
+        self.tokens = self.tokens.saturating_add(delta.tokens);
+        add_finite_cost(&mut self.total_cost, delta.total_cost);
     }
+}
+
+type DailyActivity = HashMap<DayKey, DayActivity>;
+
+/// A single model shares the session's daily totals. In multi-model sessions
+/// even models with no activity count towards the model's session count.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SessionModels {
+    Empty,
+    Single(String),
+    Multiple(HashMap<String, DailyActivity>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub harness: Harness,
     pub start_day: DayKey,
-    pub models_used: HashSet<String>,
-    pub activity_by_day: HashMap<DayKey, DayActivity>,
+    pub models: SessionModels,
+    pub activity_by_day: DailyActivity,
+}
+
+impl SessionRecord {
+    pub fn new(harness: Harness, start_day: DayKey) -> Self {
+        Self {
+            harness,
+            start_day,
+            models: SessionModels::Empty,
+            activity_by_day: HashMap::new(),
+        }
+    }
+
+    pub fn note_model(&mut self, key: &str) {
+        self.record(key, None);
+    }
+
+    pub fn add(&mut self, day: DayKey, key: &str, messages: u64, tokens: u64, cost: f64) {
+        let delta = DayActivity { messages, tokens, total_cost: cost };
+        self.record(key, Some((day, delta)));
+    }
+
+    fn record(&mut self, key: &str, event: Option<(DayKey, DayActivity)>) {
+        match &mut self.models {
+            SessionModels::Empty => self.models = SessionModels::Single(key.to_owned()),
+            SessionModels::Single(first) if first != key => {
+                // All activity so far belongs to the first model. Keep the
+                // session totals in event order, including floating-point costs.
+                let mut models = HashMap::with_capacity(2);
+                models.insert(std::mem::take(first), self.activity_by_day.clone());
+                self.models = SessionModels::Multiple(models);
+            }
+            _ => {}
+        }
+        if let SessionModels::Multiple(models) = &mut self.models {
+            let days = match models.get_mut(key) {
+                Some(days) => days,
+                None => models.entry(key.to_owned()).or_default(),
+            };
+            if let Some((day, delta)) = event {
+                days.entry(day).or_default().add(delta);
+            }
+        }
+        if let Some((day, delta)) = event {
+            self.activity_by_day.entry(day).or_default().add(delta);
+        }
+    }
 }
 
 pub fn format_count(n: f64) -> String {

@@ -1,6 +1,6 @@
 use crate::cache::{CachedOpenCodeDb, DbStamp};
 use crate::model::{
-    day_key_from_epoch_ms, model_key_from_parts, DayActivity, DayKey, Harness, SessionRecord,
+    day_key_from_epoch_ms, model_key_from_parts, DayKey, Harness, SessionRecord,
 };
 use crate::parsers::{db_stamp, first_positive_number, open_sqlite_readonly};
 use crate::pricing::{home_dir, traces_root, PricingCatalog};
@@ -71,16 +71,10 @@ pub fn parse_opencode(
     (filtered, dirty)
 }
 
-struct OpenCodeAcc {
-    start_day: DayKey,
-    models_used: HashSet<String>,
-    activity_by_day: HashMap<DayKey, DayActivity>,
-}
-
 /// Isolates errors per DB so one corrupt/locked DB does not hide healthy DBs.
 /// Returns `(sessions, all_ok)`; cache is updated only when `all_ok == true`.
 pub fn read_opencode_db_list(paths: &[&Path], pricing: &PricingCatalog) -> (Vec<SessionRecord>, bool) {
-    let mut sessions_by_id: HashMap<String, OpenCodeAcc> = HashMap::new();
+    let mut sessions_by_id: HashMap<String, SessionRecord> = HashMap::new();
     let mut seen_msg_ids: HashSet<String> = HashSet::new();
     let mut all_ok = true;
 
@@ -106,14 +100,7 @@ pub fn read_opencode_db_list(paths: &[&Path], pricing: &PricingCatalog) -> (Vec<
                     continue;
                 }
                 if let Some(dk) = day_key_from_epoch_ms(tc) {
-                    sessions_by_id.insert(
-                        id,
-                        OpenCodeAcc {
-                            start_day: dk,
-                            models_used: HashSet::new(),
-                            activity_by_day: HashMap::new(),
-                        },
-                    );
+                    sessions_by_id.insert(id, SessionRecord::new(Harness::OpenCode, dk));
                 }
             }
             Ok(())
@@ -145,11 +132,9 @@ pub fn read_opencode_db_list(paths: &[&Path], pricing: &PricingCatalog) -> (Vec<
                     Some(s) => s,
                     None => {
                         let Some(dk) = msg_day else { continue };
-                        sessions_by_id.entry(sid).or_insert_with(|| OpenCodeAcc {
-                            start_day: dk,
-                            models_used: HashSet::new(),
-                            activity_by_day: HashMap::new(),
-                        })
+                        sessions_by_id
+                            .entry(sid)
+                            .or_insert_with(|| SessionRecord::new(Harness::OpenCode, dk))
                     }
                 };
                 let Some(data_str) = data_opt else { continue };
@@ -168,7 +153,6 @@ pub fn read_opencode_db_list(paths: &[&Path], pricing: &PricingCatalog) -> (Vec<
                     .unwrap_or("unknown");
                 let mk = model_key_from_parts(Some(provider), Some(model))
                     .unwrap_or_else(|| "opencode/unknown".to_string());
-                session.models_used.insert(mk.clone());
 
                 let mut tok = 0.0_f64;
                 let mut in_tok = 0.0_f64;
@@ -196,11 +180,7 @@ pub fn read_opencode_db_list(paths: &[&Path], pricing: &PricingCatalog) -> (Vec<
                 }
 
                 let day = msg_day.unwrap_or(session.start_day);
-                session
-                    .activity_by_day
-                    .entry(day)
-                    .or_default()
-                    .add(&mk, 1, tok.round() as u64, cost);
+                session.add(day, &mk, 1, tok.round() as u64, cost);
             }
             Ok(())
         })();
@@ -212,12 +192,6 @@ pub fn read_opencode_db_list(paths: &[&Path], pricing: &PricingCatalog) -> (Vec<
     let sessions = sessions_by_id
         .into_values()
         .filter(|s| !s.activity_by_day.is_empty())
-        .map(|s| SessionRecord {
-            harness: Harness::OpenCode,
-            start_day: s.start_day,
-            models_used: s.models_used,
-            activity_by_day: s.activity_by_day,
-        })
         .collect();
     (sessions, all_ok)
 }

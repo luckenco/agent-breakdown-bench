@@ -1,6 +1,6 @@
 # Benchmark & Hillclimb Results
 
-- **Updated**: `2026-12-23T18:41:14.845833+00:00`
+- **Updated**: `2026-12-23T18:47:31.805284+00:00`
 - **Score formula** (lower is better, scale-invariant geomean): `sqrt(cold_1y_ms * warm_1y_ascii_ms)`
 
 ## Scoreboard
@@ -14,7 +14,7 @@
 
 | Target | Rounds Run | Kept | API-eq Spend | LLM Time | Build Time | Bench Time | Total Tokens |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `rust` | 5 | 1 | $5.91 | 1844.8s | 0.3s | 53.7s | 3,212,573 |
+| `rust` | 6 | 2 | $7.16 | 2212.7s | 0.4s | 62.5s | 3,819,827 |
 
 ## Rust Hillclimb Rounds
 
@@ -25,3 +25,4 @@
 | 3 | REVERT | 234.28 | 976.5 ms | 56.2 ms | 62.2 M | $1.24 | $3.20 | Parallelize independently checksummed cache sections and overlap decoding with pricing catalog loading. |
 | 4 | REVERT | 164.86 | 615.9 ms | 44.1 ms | 62.4 M | $1.30 | $4.50 | Reuse pre-hashed event identities in pre-sized, borrowed-key deduplication tables for Pi, OMP, and Claude. |
 | 5 | KEEP | 149.50 | 482.0 ms | 46.4 ms | 70.3 M | $1.41 | $5.91 | Selectively deserialize JSONL accounting fields to avoid constructing full transcript trees during cold scans. |
+| 6 | KEEP | 140.66 | 484.5 ms | 40.8 ms | 61.3 M | $1.25 | $7.16 | Share daily totals for single-model sessions, allocating separate model breakdowns only when a second model appears. |

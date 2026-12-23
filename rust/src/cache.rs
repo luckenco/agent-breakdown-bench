@@ -7,8 +7,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-const CACHE_MAGIC: &[u8; 8] = b"ABTUI002";
-pub const CACHE_SCHEMA_VERSION: u32 = 2;
+const CACHE_MAGIC: &[u8; 8] = b"ABTUI003";
+pub const CACHE_SCHEMA_VERSION: u32 = 3;
 /// Hard cap on cache file payload size (256 MiB) to guard against corrupt/oversized cache DoS.
 const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 const HEADER_LEN: usize = 8 + 4 + 8 + 8; // magic + version + fnv64 checksum + payload_len
@@ -183,7 +183,7 @@ impl AppCache {
     }
 
     pub fn cache_path() -> PathBuf {
-        xdg_cache_dir().join("cache-v2.bin")
+        xdg_cache_dir().join("cache-v3.bin")
     }
 
     pub fn load(pricing_fingerprint: u64, tz_fingerprint: u64) -> Self {
@@ -257,7 +257,7 @@ impl AppCache {
     pub fn save_to_path(&self, final_path: &Path) -> std::io::Result<()> {
         let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
-        let tmp_path = parent.join(format!("cache-v2.{}.tmp", std::process::id()));
+        let tmp_path = parent.join(format!("cache-v3.{}.tmp", std::process::id()));
         let payload = bincode_options()
             .serialize(self)
             .map_err(std::io::Error::other)?;
