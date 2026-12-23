@@ -4,6 +4,7 @@ use crate::cache::{
 use crate::model::{
     day_key_from_epoch_ms, model_key_from_parts, DayActivity, DayKey, Harness, SessionRecord,
 };
+use crate::parsers::json::{project, Object};
 use crate::parsers::{
     db_stamp, file_stamp, first_positive_number, for_each_line_bytes, has_unicode_escape,
     open_sqlite_readonly,
@@ -11,6 +12,7 @@ use crate::parsers::{
 use crate::pricing::{home_dir, traces_root, PricingCatalog};
 use memchr::memmem;
 use rayon::prelude::*;
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -320,26 +322,33 @@ fn read_codex_sqlite_threads(db_path: &Path) -> Option<Vec<CachedCodexThread>> {
 }
 
 fn read_codex_history(path: &Path) -> Option<Vec<(String, i64, u64)>> {
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct Prompt {
+        session_id: Value,
+        ts: Value,
+    }
+
     let mut out = Vec::new();
     let f_sid = memmem::Finder::new(b"\"session_id\"");
     let read_res = for_each_line_bytes(path, |line| {
         if f_sid.find(line).is_none() && !has_unicode_escape(line) {
             return;
         }
-        let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(line) else {
+        let Some(obj) = project::<Prompt>(line) else {
             return;
         };
-        let Some(sid) = obj.get("session_id").and_then(Value::as_str) else {
+        let Value::String(sid) = obj.session_id else {
             return;
         };
-        let Some(ts) = obj.get("ts").and_then(Value::as_f64) else {
+        let Some(ts) = obj.ts.as_f64() else {
             return;
         };
         if !ts.is_finite() {
             return;
         }
         let ms = if ts > 1e12 { ts } else { ts * 1000.0 } as i64;
-        out.push((sid.to_string(), ms, ts.to_bits()));
+        out.push((sid, ms, ts.to_bits()));
     });
     read_res.ok()?;
     Some(out)
@@ -368,6 +377,24 @@ fn resolve_codex_rollout_file(rollout_path: &str, traces_root: &Path) -> Option<
 }
 
 fn scan_codex_rollout_split(path: &Path, expected_tokens: f64) -> Option<[f64; 5]> {
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct Rollout {
+        payload: Object<Payload>,
+    }
+
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct Payload {
+        info: Object<Info>,
+    }
+
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct Info {
+        total_token_usage: Value,
+    }
+
     let finder = memmem::Finder::new(b"\"total_token_usage\"");
     let mut latest: Option<[f64; 5]> = None;
 
@@ -375,15 +402,13 @@ fn scan_codex_rollout_split(path: &Path, expected_tokens: f64) -> Option<[f64; 5
         if finder.find(line).is_none() && !has_unicode_escape(line) {
             return;
         }
-        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+        let Some(info) = project::<Rollout>(line)
+            .and_then(|r| r.payload.0)
+            .and_then(|p| p.info.0)
+        else {
             return;
         };
-        let Some(tc) = v
-            .get("payload")
-            .and_then(|p| p.get("info"))
-            .and_then(|i| i.get("total_token_usage"))
-            .and_then(Value::as_object)
-        else {
+        let Some(tc) = info.total_token_usage.as_object() else {
             return;
         };
         let total = tc

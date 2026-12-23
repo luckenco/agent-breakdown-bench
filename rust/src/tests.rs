@@ -1,6 +1,6 @@
 use crate::cache::{AppCache, DbStamp};
 use crate::model::{day_key_from_date, today_local, Harness};
-use crate::parsers::{antigravity, codex, opencode, pi};
+use crate::parsers::{antigravity, claude, codex, opencode, pi};
 use crate::pricing::PricingCatalog;
 use std::collections::HashMap;
 use std::fs;
@@ -142,6 +142,48 @@ fn pi_subagent_children_not_dropped_by_parent_hash() {
     assert_eq!(act.tokens, 579);
     assert!((act.total_cost - 0.20).abs() < 1e-9);
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_projected_content_and_nested_leaf_changes() {
+    let dir = temp_dir("claude-projection");
+    let nested = dir.join("project/subagents");
+    fs::create_dir_all(&nested).unwrap();
+    let path = nested.join("agent.jsonl");
+    let body = [
+        r#"{"type":"user","uuid":"a","timestamp":"2026-01-02T12:00:00Z","message":{"content":"hello"}}"#,
+        r#"{"type":"user","uuid":"b","message":{"content":[null,{"type":"tool_result","content":[{"type":"text"}]},{"type":"t\u0065xt"}]}}"#,
+        r#"{"type":"user","uuid":"c","message":{"content":[{"type":"tool_result","content":[{"type":"text"}]}]}}"#,
+        r#"{"type":"user","uuid":"d","message":{"content":" \t "}}"#,
+        r#"{"type":"user","uuid":"e","isMeta":true,"message":{"content":"meta"}}"#,
+        r#"{"type":"user","message":[{"content":"not an object"}]}"#,
+        r#"{"type":"assistant","message":{"id":"m","model":"test","usage":{"input_tokens":999},"\u0075sage":{"input_tokens":123},"content":[{"type":"text","text":"ignored"}]}}"#,
+    ].join("\n");
+    fs::write(&path, &body).unwrap();
+    let stamp = SystemTime::now();
+    filetime_set(&path, stamp);
+    let pricing = PricingCatalog::load();
+    let mut cache = HashMap::new();
+    let mut scan = || {
+        let (sessions, _) = claude::parse_claude(std::slice::from_ref(&dir), 0, &pricing, &mut cache);
+        sessions.iter().flat_map(|s| s.activity_by_day.values()).fold(
+            (0, 0), |(msgs, tokens), a| (msgs + a.messages, tokens + a.tokens),
+        )
+    };
+    assert_eq!(scan(), (3, 123));
+    assert_eq!(scan(), (3, 123));
+
+    // Same size, new mtime. Then change size while keeping that mtime.
+    let later = stamp + Duration::from_secs(5);
+    fs::write(&path, body.replace("123", "456")).unwrap();
+    filetime_set(&path, later);
+    assert_eq!(scan(), (3, 456));
+    fs::write(&path, body.replace("123", "7890")).unwrap();
+    filetime_set(&path, later);
+    assert_eq!(scan(), (3, 7890));
+    fs::remove_file(&path).unwrap();
+    assert_eq!(scan(), (0, 0));
     let _ = fs::remove_dir_all(&dir);
 }
 

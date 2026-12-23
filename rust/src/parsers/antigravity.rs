@@ -1,9 +1,11 @@
 use crate::cache::CachedSessionFile;
 use crate::model::{day_key_from_rfc3339, DayActivity, DayKey, Harness, SessionRecord};
+use crate::parsers::json::project;
 use crate::parsers::{file_stamp, for_each_line_bytes, has_unicode_escape, stamp_day_key};
 use crate::pricing::PricingCatalog;
 use memchr::memmem;
 use rayon::prelude::*;
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -123,6 +125,18 @@ pub fn parse_antigravity(
     (sessions, dirty)
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct TranscriptEntry {
+    #[serde(rename = "type")]
+    kind: Value,
+    created_at: Value,
+    model: Value,
+    input_tokens: Value,
+    cache_read_tokens: Value,
+    output_tokens: Value,
+}
+
 struct RawTurn {
     day: Option<DayKey>,
     model: Option<String>,
@@ -163,14 +177,11 @@ fn parse_single_antigravity_file(
             return;
         }
 
-        let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(line) else {
+        let Some(obj) = project::<TranscriptEntry>(line) else {
             return;
         };
 
-        let day = obj
-            .get("created_at")
-            .and_then(Value::as_str)
-            .and_then(day_key_from_rfc3339);
+        let day = obj.created_at.as_str().and_then(day_key_from_rfc3339);
         if started_day.is_none() {
             if let Some(d) = day {
                 started_day = Some(d);
@@ -178,8 +189,8 @@ fn parse_single_antigravity_file(
         }
 
         let raw_model = obj
-            .get("model")
-            .and_then(Value::as_str)
+            .model
+            .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| format!("antigravity/{s}"));
@@ -187,20 +198,11 @@ fn parse_single_antigravity_file(
             last_model = Some(m.clone());
         }
 
-        let in_tok = obj
-            .get("input_tokens")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let cache_tok = obj
-            .get("cache_read_tokens")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let out_tok = obj
-            .get("output_tokens")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
+        let in_tok = obj.input_tokens.as_f64().unwrap_or(0.0);
+        let cache_tok = obj.cache_read_tokens.as_f64().unwrap_or(0.0);
+        let out_tok = obj.output_tokens.as_f64().unwrap_or(0.0);
         let tok = in_tok + cache_tok + out_tok;
-        let typ = obj.get("type").and_then(Value::as_str);
+        let typ = obj.kind.as_str();
         let is_msg = typ == Some("USER_INPUT") || typ == Some("PLANNER_RESPONSE") || tok > 0.0;
         if !is_msg {
             return;

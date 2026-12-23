@@ -3,6 +3,7 @@ use crate::model::{
     day_key_from_rfc3339, hash_key_128, model_key_from_parts, DayActivity, DayKey, Harness,
     SessionRecord,
 };
+use crate::parsers::json::{project, Object};
 use crate::parsers::{
     canonical_session_stem, first_positive_number, for_each_line_bytes, has_unicode_escape,
     parse_json_value_date, walk_matching_files,
@@ -11,6 +12,7 @@ use crate::pricing::PricingCatalog;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use memchr::memmem;
 use rayon::prelude::*;
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -189,6 +191,59 @@ impl ModelInterner {
             self.list.push(model.to_string());
         }
         idx
+    }
+}
+
+// Keep flexible scalar and usage fields, but never materialize message.content,
+// tool output, or unrelated details. Only subagent results need nested records.
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct PiEntry {
+    #[serde(rename = "type")]
+    kind: Value,
+    id: Value,
+    timestamp: Value,
+    provider: Value,
+    model: Value,
+    model_id: Value,
+    usage: Value,
+    message: Object<PiMessage>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct PiMessage {
+    role: Value,
+    tool_name: Value,
+    timestamp: Value,
+    provider: Value,
+    model: Value,
+    model_id: Value,
+    usage: Value,
+    details: Object<ToolDetails>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ToolDetails {
+    results: Value,
+}
+
+impl PiEntry {
+    fn meta(&self) -> PiEntryMeta<'_> {
+        let msg = self.message.0.as_ref();
+        PiEntryMeta {
+            provider: nullish(Some(&self.provider), msg.map(|m| &m.provider)).and_then(Value::as_str),
+            model: nullish(Some(&self.model), msg.map(|m| &m.model)).and_then(Value::as_str),
+            model_id: nullish(Some(&self.model_id), msg.map(|m| &m.model_id)).and_then(Value::as_str),
+            usage: nullish(Some(&self.usage), msg.map(|m| &m.usage)).and_then(Value::as_object),
+        }
+    }
+
+    fn day(&self, fallback: Option<DayKey>) -> Option<DayKey> {
+        parse_json_value_date(self.message.0.as_ref().map(|m| &m.timestamp))
+            .or_else(|| parse_json_value_date(Some(&self.timestamp)))
+            .or(fallback)
     }
 }
 
@@ -382,13 +437,13 @@ fn parse_single_pi_file(
             return;
         }
 
-        let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(line) else {
+        let Some(obj) = project::<PiEntry>(line) else {
             return;
         };
 
-        let typ = obj.get("type").and_then(Value::as_str);
+        let typ = obj.kind.as_str();
         if started_day.is_none() && typ == Some("session") {
-            if let Some(ts) = obj.get("timestamp").and_then(Value::as_str) {
+            if let Some(ts) = obj.timestamp.as_str() {
                 if let Some(dk) = day_key_from_rfc3339(ts) {
                     started_day = Some(dk);
                 }
@@ -396,8 +451,8 @@ fn parse_single_pi_file(
             return;
         }
         if typ == Some("model_change") {
-            let p = obj.get("provider").and_then(Value::as_str);
-            let mid = obj.get("modelId").and_then(Value::as_str);
+            let p = obj.provider.as_str();
+            let mid = obj.model_id.as_str();
             if let Some(mk) = model_key_from_parts(p, mid) {
                 let idx = interner.intern(&mk);
                 model_change_models.push(idx);
@@ -407,10 +462,7 @@ fn parse_single_pi_file(
         }
 
         let mut entry_hash = 0_u128;
-        if let (Some(id), Some(ts)) = (
-            obj.get("id").and_then(Value::as_str),
-            obj.get("timestamp").and_then(Value::as_str),
-        ) {
+        if let (Some(id), Some(ts)) = (obj.id.as_str(), obj.timestamp.as_str()) {
             let mut key_buf =
                 String::with_capacity(harness_prefix.len() + 2 + id.len() + ts.len());
             key_buf.push_str(harness_prefix);
@@ -424,8 +476,8 @@ fn parse_single_pi_file(
             }
         }
 
+        let meta = obj.meta();
         if typ != Some("message") {
-            let meta = extract_provider_model_usage(&obj);
             if meta.usage.is_none() {
                 if entry_hash != 0 {
                     seen_only_hashes.push(entry_hash);
@@ -437,7 +489,7 @@ fn parse_single_pi_file(
                 .unwrap_or_else(|| unknown_harness.clone());
             let tok = extract_pi_tokens(meta.usage);
             let cost = extract_pi_cost(meta.usage, &mk, pricing);
-            let day = extract_entry_day(&obj, started_day);
+            let day = obj.day(started_day);
             push_pi_event(
                 &mut events,
                 &mut interner,
@@ -452,44 +504,31 @@ fn parse_single_pi_file(
             return;
         }
 
-        let msg = obj.get("message").and_then(Value::as_object);
-        let is_subagent = msg
-            .map(|m| {
-                m.get("role").and_then(Value::as_str) == Some("toolResult")
-                    && m.get("toolName").and_then(Value::as_str) == Some("subagent")
-                    && m.get("details").and_then(Value::as_object).is_some()
-            })
-            .unwrap_or(false);
-
-        if !is_subagent {
-            let meta = extract_provider_model_usage(&obj);
-            let mk = model_key_from_parts(meta.provider, meta.model)
-                .or_else(|| model_key_from_parts(meta.provider, meta.model_id))
-                .or_else(|| current_model.clone())
-                .unwrap_or_else(|| unknown_harness.clone());
-            let tok = extract_pi_tokens(meta.usage);
-            let cost = extract_pi_cost(meta.usage, &mk, pricing);
-            let day = extract_entry_day(&obj, started_day);
+        let parent_mk = model_key_from_parts(meta.provider, meta.model)
+            .or_else(|| model_key_from_parts(meta.provider, meta.model_id))
+            .or_else(|| current_model.clone())
+            .unwrap_or_else(|| unknown_harness.clone());
+        let fallback_day = obj.day(started_day);
+        let details = obj
+            .message
+            .0
+            .as_ref()
+            .filter(|m| m.role == "toolResult" && m.tool_name == "subagent")
+            .and_then(|m| m.details.0.as_ref());
+        let Some(details) = details else {
             push_pi_event(
                 &mut events,
                 &mut interner,
                 entry_hash,
                 false,
-                day,
-                &mk,
+                fallback_day,
+                &parent_mk,
                 1,
-                tok,
-                cost,
+                extract_pi_tokens(meta.usage),
+                extract_pi_cost(meta.usage, &parent_mk, pricing),
             );
             return;
-        }
-
-        let agg_meta = extract_provider_model_usage(&obj);
-        let parent_mk = model_key_from_parts(agg_meta.provider, agg_meta.model)
-            .or_else(|| model_key_from_parts(agg_meta.provider, agg_meta.model_id))
-            .or_else(|| current_model.clone())
-            .unwrap_or_else(|| unknown_harness.clone());
-        let fallback_day = extract_entry_day(&obj, started_day);
+        };
         push_pi_event(
             &mut events,
             &mut interner,
@@ -504,11 +543,8 @@ fn parse_single_pi_file(
 
         let mut child_tokens = 0.0_f64;
         let mut child_cost = 0.0_f64;
-        if let Some(details) = msg
-            .and_then(|m| m.get("details"))
-            .and_then(Value::as_object)
-        {
-            for child in record_list(details, "results") {
+        if let Some(results) = details.results.as_array() {
+            for child in results.iter().filter_map(Value::as_object) {
                 let cmeta = extract_provider_model_usage(child);
                 let cmk = model_key_from_parts(cmeta.provider, cmeta.model.or(cmeta.model_id))
                     .unwrap_or_else(|| "subagent/unknown".to_string());
@@ -586,17 +622,16 @@ fn parse_single_pi_file(
             }
         }
 
-        let miss_tok = (extract_pi_tokens(agg_meta.usage) - child_tokens).max(0.0);
+        let miss_tok = (extract_pi_tokens(meta.usage) - child_tokens).max(0.0);
         let cm_ref = current_model.as_deref().unwrap_or("");
-        let miss_cost = (extract_pi_cost(agg_meta.usage, cm_ref, pricing) - child_cost).max(0.0);
+        let miss_cost = (extract_pi_cost(meta.usage, cm_ref, pricing) - child_cost).max(0.0);
         if miss_tok > 0.0 || miss_cost > 1e-12 {
-            let ad = extract_entry_day(&obj, started_day);
             push_pi_event(
                 &mut events,
                 &mut interner,
                 entry_hash,
                 true,
-                ad,
+                fallback_day,
                 "subagent/unknown",
                 0,
                 miss_tok,

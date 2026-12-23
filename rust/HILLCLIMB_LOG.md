@@ -1,3 +1,8 @@
 # Rust Hillclimb Log
 
 - T=0 Launch Baseline: score `161.19`, cold1y `563.7ms`, cold30d `642.6ms`, warm1y `46.1ms`, wRSS `70.0MiB`, cache `14.50MiB`
+- **R1 REVERT** ($0.97, 378.8s): Cache merged Pi, OMP, and Claude sessions behind ordered leaf-stat validation, loading per-event data only when replay is needed. — cold1y regressed 563.7->602.2ms (>5%)
+- **R2 REVERT** ($0.99, 281.8s): Aggregate Pi, OMP, and Claude replay events by numeric model ID before materializing string-keyed breakdowns. — score 167.63 vs best 161.19 (<1.5% geomean improvement)
+- **R3 REVERT** ($1.24, 366.6s): Parallelize independently checksummed cache sections and overlap decoding with pricing catalog loading. — score 234.28 vs best 161.19 (<1.5% geomean improvement)
+- **R4 REVERT** ($1.30, 403.8s): Reuse pre-hashed event identities in pre-sized, borrowed-key deduplication tables for Pi, OMP, and Claude. — score 164.86 vs best 161.19 (<1.5% geomean improvement)
+- **R5 KEEP** ($1.41, 413.8s): Selectively deserialize JSONL accounting fields to avoid constructing full transcript trees during cold scans. | score 161.19->149.50, cold1y 563.7->482.0ms, warm1y 46.1->46.4ms, wRSS 70.3MiB

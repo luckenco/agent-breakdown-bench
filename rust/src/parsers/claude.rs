@@ -3,6 +3,7 @@ use crate::model::{
     day_key_from_rfc3339, hash_key_128, model_key_from_parts, DayActivity, DayKey, Harness,
     SessionRecord,
 };
+use crate::parsers::json::{project, Object};
 use crate::parsers::{
     canonical_session_stem, first_positive_number, for_each_line_bytes, has_unicode_escape,
     walk_matching_files,
@@ -10,7 +11,9 @@ use crate::parsers::{
 use crate::pricing::PricingCatalog;
 use memchr::memmem;
 use rayon::prelude::*;
-use serde_json::{Map, Value};
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -129,24 +132,82 @@ pub fn parse_claude(
     (sessions, dirty)
 }
 
-fn is_claude_human_user_entry(obj: &Map<String, Value>) -> bool {
-    if obj.get("type").and_then(Value::as_str) != Some("user") {
-        return false;
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ClaudeEntry {
+    #[serde(rename = "type")]
+    kind: Value,
+    #[serde(rename = "isMeta")]
+    is_meta: Value,
+    uuid: Value,
+    timestamp: Value,
+    message: Object<ClaudeMessage>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ClaudeMessage {
+    id: Value,
+    model: Value,
+    usage: Value,
+    #[serde(rename = "content", deserialize_with = "has_text")]
+    has_text: bool,
+}
+
+// User messages may be plain strings or arrays interleaving text and large
+// tool results. Only the part type matters, not the text or tool payload.
+fn has_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    #[derive(Default, Deserialize)]
+    struct Part {
+        #[serde(rename = "type", default)]
+        kind: Value,
     }
-    if obj.get("isMeta").and_then(Value::as_bool) == Some(true) {
-        return false;
+
+    struct Content;
+    impl<'de> Visitor<'de> for Content {
+        type Value = bool;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("message content")
+        }
+
+        fn visit_str<E>(self, text: &str) -> Result<bool, E> {
+            Ok(!text.trim().is_empty())
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+            while let Some(Object(part)) = seq.next_element::<Object<Part>>()? {
+                if part.is_some_and(|p| p.kind == "text") {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(false)
+        }
+
+        fn visit_unit<E>(self) -> Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<bool, E> {
+            Ok(false)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<bool, E> {
+            Ok(false)
+        }
     }
-    let Some(msg) = obj.get("message").and_then(Value::as_object) else {
-        return false;
-    };
-    match msg.get("content") {
-        Some(Value::String(s)) => !s.trim().is_empty(),
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(Value::as_object)
-            .any(|part| part.get("type").and_then(Value::as_str) == Some("text")),
-        _ => false,
-    }
+
+    deserializer.deserialize_any(Content)
 }
 
 fn parse_single_claude_file(
@@ -189,28 +250,25 @@ fn parse_single_claude_file(
             return;
         }
 
-        let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(line) else {
+        let Some(obj) = project::<ClaudeEntry>(line) else {
             return;
         };
 
-        let valid_day = obj
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .and_then(day_key_from_rfc3339);
+        let valid_day = obj.timestamp.as_str().and_then(day_key_from_rfc3339);
         if started_day.is_none() {
             if let Some(d) = valid_day {
                 started_day = Some(d);
             }
         }
 
-        if is_claude_human_user_entry(&obj) {
-            let u_key = if let Some(uuid) = obj.get("uuid").and_then(Value::as_str) {
+        let Some(msg) = obj.message.0 else {
+            return;
+        };
+        if obj.kind == "user" && obj.is_meta.as_bool() != Some(true) && msg.has_text {
+            let u_key = if let Some(uuid) = obj.uuid.as_str() {
                 hash_key_128(uuid.as_bytes())
             } else {
-                let ts = obj
-                    .get("timestamp")
-                    .and_then(Value::as_str)
-                    .unwrap_or("undefined");
+                let ts = obj.timestamp.as_str().unwrap_or("undefined");
                 let mut buf = String::with_capacity(stem.len() + 1 + ts.len());
                 buf.push_str(stem);
                 buf.push(':');
@@ -226,17 +284,10 @@ fn parse_single_claude_file(
             return;
         }
 
-        let Some(msg) = obj.get("message").and_then(Value::as_object) else {
+        let Some(u) = msg.usage.as_object() else {
             return;
         };
-        let Some(u) = msg.get("usage").and_then(Value::as_object) else {
-            return;
-        };
-        let raw_model = msg
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
+        let raw_model = msg.model.as_str().map(str::trim).unwrap_or("");
         if raw_model.is_empty() || raw_model == "<synthetic>" {
             return;
         }
@@ -254,7 +305,7 @@ fn parse_single_claude_file(
         let tok = in_tok + cw_tok + cr_tok + out_tok;
         let cost = pricing.estimate_api_cost(&mk, in_tok, cr_tok, cw_tok, out_tok, true);
 
-        let msg_id_hash = if let Some(mid) = msg.get("id").and_then(Value::as_str) {
+        let msg_id_hash = if let Some(mid) = msg.id.as_str() {
             hash_key_128(mid.as_bytes())
         } else {
             let fallback = format!("{}:{}", stem, assistant_map.len());
