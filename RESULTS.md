@@ -1,6 +1,6 @@
 # Benchmark & Hillclimb Results
 
-- **Updated**: `2026-12-23T19:13:06.967586+00:00`
+- **Updated**: `2026-12-23T19:39:39.287146+00:00`
 - **Score formula** (lower is better, scale-invariant geomean): `sqrt(cold_1y_ms * warm_1y_ascii_ms)`
 
 ## Scoreboard
@@ -14,7 +14,7 @@
 
 | Target | Rounds Run | Kept | API-eq Spend | LLM Time | Build Time | Bench Time | Total Tokens |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `rust` | 10 | 4 | $11.63 | 3693.8s | 0.6s | 96.2s | 6,348,514 |
+| `rust` | 14 | 5 | $17.03 | 5222.2s | 0.9s | 130.2s | 9,530,752 |
 
 ## Rust Hillclimb Rounds
 
@@ -30,3 +30,7 @@
 | 8 | REVERT | 131.11 | 488.7 ms | 35.2 ms | 58.4 M | $0.99 | $9.63 | Build only the selected date range on demand and reuse previously visited ranges in the interactive TUI. |
 | 9 | REVERT | 137.45 | 510.0 ms | 37.0 ms | 57.6 M | $0.80 | $10.43 | Store single-day session and model totals inline, allocating daily hash maps only when activity spans multiple days. |
 | 10 | KEEP | 129.16 | 474.8 ms | 35.1 ms | 60.7 M | $1.20 | $11.63 | Overlap Pi, OMP, Claude, and Antigravity leaf-file discovery and stat validation with pricing and cache loading. |
+| 11 | REVERT | 130.34 | 491.4 ms | 34.6 ms | 49.9 M | $1.07 | $12.70 | Cache sparse cross-file duplicate positions for Pi, OMP, and Claude behind ordered leaf-stat validation, enabling parallel session replay. |
+| 12 | REVERT | 129.08 | 466.6 ms | 35.7 ms | 61.0 M | $0.91 | $13.61 | Replace serial cache checksums, pricing input fingerprints, and event identity hashes with SIMD-accelerated XXH3. |
+| 13 | REVERT | 128.95 | 489.5 ms | 34.0 ms | 60.8 M | $1.76 | $15.38 | Consolidated four per-group metric maps into shared counters, reducing allocations and repeated hashing during range aggregation. |
+| 14 | KEEP | 94.54 | 463.3 ms | 19.3 ms | 14.1 M | $1.65 | $17.03 | Cache an ordered daily activity index across all six harnesses, bypassing event replay on warm startup while retaining real leaf-file, database, WAL, timezone, and pricing validation. |

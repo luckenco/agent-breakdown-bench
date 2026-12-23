@@ -1,6 +1,7 @@
+use crate::activity::{ActivityIndex, Target};
 use crate::model::{
     add_finite_cost, day_key_from_date, weighted_mix, DayActivity, DayKey, GroupMode, Harness, Metric,
-    Rgb, SessionModels, SessionRecord, EMPTY_CELL, OTHER_RGB, PALETTE, RANGE_DAYS,
+    Rgb, EMPTY_CELL, OTHER_RGB, PALETTE, RANGE_DAYS,
 };
 use chrono::{Duration, NaiveDate};
 use std::collections::{HashMap, HashSet};
@@ -162,7 +163,7 @@ impl RangeData {
 }
 
 pub fn build_ranges(
-    sessions: &[SessionRecord],
+    activity: &ActivityIndex,
     end_date: NaiveDate,
     harness_filter: &str,
     group_mode: GroupMode,
@@ -178,58 +179,39 @@ pub fn build_ranges(
         .map(|&d| (d, RangeData::empty(d, end_date)))
         .collect();
 
-    for session in sessions {
-        let h_str = session.harness.as_str();
-        if let Some(ref set) = allowed {
-            if !set.contains(h_str) {
-                continue;
-            }
+    for row in &activity.rows {
+        let harness = row.harness.as_str();
+        if allowed.as_ref().is_some_and(|set| !set.contains(harness)) {
+            continue;
         }
-
-        let (single, multiple) = match (group_mode, &session.models) {
-            (GroupMode::Harness, _) => (Some(h_str), None),
-            (_, SessionModels::Single(key)) => (Some(key.as_str()), None),
-            (_, SessionModels::Multiple(models)) => (None, Some(models)),
-            (_, SessionModels::Empty) => (None, None),
+        let (count_totals, key) = match (group_mode, row.target) {
+            (GroupMode::Harness, Target::Model(_)) => continue,
+            (GroupMode::Harness, _) => (true, Some(harness)),
+            (GroupMode::Model, Target::Harness) => (true, None),
+            (GroupMode::Model, Target::Both(id)) => (true, Some(activity.models[id].as_str())),
+            (GroupMode::Model, Target::Model(id)) => (false, Some(activity.models[id].as_str())),
         };
+        let act = &row.activity;
         for range in ranges.values_mut() {
-            let start_idx = range.day_idx_by_key.get(&session.start_day).copied();
-            if let Some(idx) = start_idx {
-                range.sessions += 1;
-                range.days[idx].sessions += 1;
-                if let Some(key) = single {
-                    range.count_session(idx, key);
-                }
-            }
-
-            for (&dk, act) in &session.activity_by_day {
-                let Some(&idx) = range.day_idx_by_key.get(&dk) else {
-                    continue;
-                };
+            let Some(&idx) = range.day_idx_by_key.get(&row.day) else {
+                continue;
+            };
+            if count_totals {
+                range.sessions += u64::from(row.starts);
                 range.total_messages = range.total_messages.saturating_add(act.messages);
                 range.total_tokens = range.total_tokens.saturating_add(act.tokens);
                 add_finite_cost(&mut range.total_cost, act.total_cost);
                 let day = &mut range.days[idx];
+                day.sessions += u64::from(row.starts);
                 day.messages = day.messages.saturating_add(act.messages);
                 day.tokens = day.tokens.saturating_add(act.tokens);
                 add_finite_cost(&mut day.total_cost, act.total_cost);
-
-                if let Some(key) = single {
-                    range.add_group(idx, key, act);
-                }
             }
-
-            if let Some(models) = multiple {
-                for (key, days) in models {
-                    if let Some(idx) = start_idx {
-                        range.count_session(idx, key);
-                    }
-                    for (&dk, act) in days {
-                        if let Some(&idx) = range.day_idx_by_key.get(&dk) {
-                            range.add_group(idx, key, act);
-                        }
-                    }
+            if let Some(key) = key {
+                if row.starts {
+                    range.count_session(idx, key);
                 }
+                range.add_group(idx, key, act);
             }
         }
     }

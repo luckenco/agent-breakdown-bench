@@ -211,8 +211,8 @@ impl AppCache {
         cache
     }
 
-    pub fn save(&self) {
-        let _ = self.save_to_path(&Self::cache_path());
+    pub fn save(&self) -> std::io::Result<()> {
+        self.save_to_path(&Self::cache_path())
     }
 
     pub fn save_to_path(&self, final_path: &Path) -> std::io::Result<()> {

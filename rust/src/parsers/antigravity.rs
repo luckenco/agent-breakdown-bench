@@ -1,7 +1,9 @@
 use crate::cache::CachedSessionFile;
 use crate::model::{day_key_from_rfc3339, DayKey, Harness, SessionRecord};
 use crate::parsers::json::project;
-use crate::parsers::{file_stamp, for_each_line_bytes, has_unicode_escape, stamp_day_key, WalkedFile};
+use crate::parsers::{
+    file_stamp, for_each_line_bytes, has_unicode_escape, stamp_day_key, ScanStatus, WalkedFile,
+};
 use crate::pricing::PricingCatalog;
 use memchr::memmem;
 use rayon::prelude::*;
@@ -70,7 +72,7 @@ pub fn parse_antigravity(
     ordered: &[WalkedFile],
     pricing: &PricingCatalog,
     cache: &mut HashMap<String, CachedSessionFile>,
-) -> (Vec<SessionRecord>, bool) {
+) -> (Vec<SessionRecord>, ScanStatus) {
     let mut to_parse = Vec::new();
     for wf in ordered {
         let key = wf.path.to_string_lossy();
@@ -125,7 +127,7 @@ pub fn parse_antigravity(
         }
     }
 
-    (sessions, dirty)
+    (sessions, ScanStatus { dirty, failed: !failed_keys.is_empty() })
 }
 
 #[derive(Default, Deserialize)]

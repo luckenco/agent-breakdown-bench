@@ -2,36 +2,26 @@ use crate::cache::{CachedOpenCodeDb, DbStamp};
 use crate::model::{
     day_key_from_epoch_ms, model_key_from_parts, DayKey, Harness, SessionRecord,
 };
-use crate::parsers::{db_stamp, first_positive_number, open_sqlite_readonly};
-use crate::pricing::{home_dir, traces_root, PricingCatalog};
+use crate::parsers::{first_positive_number, open_sqlite_readonly, ScanStatus};
+use crate::pricing::PricingCatalog;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn parse_opencode(
     start_cutoff_day: DayKey,
+    existing: &[(PathBuf, DbStamp)],
     pricing: &PricingCatalog,
     cache: &mut HashMap<String, CachedOpenCodeDb>,
-) -> (Vec<SessionRecord>, bool) {
-    let db_paths = [
-        home_dir().join(".local/share/opencode/opencode.db"),
-        traces_root().join("opencode/opencode.sqlite"),
-    ];
-
-    let mut existing: Vec<(String, DbStamp, std::path::PathBuf)> = Vec::new();
-    for p in db_paths {
-        if let Some(stamp) = db_stamp(&p) {
-            existing.push((p.to_string_lossy().into_owned(), stamp, p));
-        }
-    }
-
+) -> (Vec<SessionRecord>, ScanStatus) {
+    let mut status = ScanStatus { dirty: false, failed: false };
     if existing.is_empty() {
-        return (Vec::new(), false);
+        return (Vec::new(), status);
     }
 
     let ordered_stamps: Vec<(String, DbStamp)> = existing
         .iter()
-        .map(|(k, s, _)| (k.clone(), *s))
+        .map(|(path, stamp)| (path.to_string_lossy().into_owned(), *stamp))
         .collect();
     let cache_key: String = ordered_stamps
         .iter()
@@ -39,11 +29,10 @@ pub fn parse_opencode(
         .collect::<Vec<_>>()
         .join("\0");
 
-    let mut dirty = false;
     let sessions = if let Some(hit) = cache.get(&cache_key).filter(|c| c.stamps == ordered_stamps) {
         hit.sessions.clone()
     } else {
-        let paths: Vec<&Path> = existing.iter().map(|(_, _, p)| p.as_path()).collect();
+        let paths: Vec<&Path> = existing.iter().map(|(p, _)| p.as_path()).collect();
         let (loaded, all_ok) = read_opencode_db_list(&paths, pricing);
         if all_ok {
             cache.insert(
@@ -53,7 +42,9 @@ pub fn parse_opencode(
                     sessions: loaded.clone(),
                 },
             );
-            dirty = true;
+            status.dirty = true;
+        } else {
+            status.failed = true;
         }
         loaded
     };
@@ -68,7 +59,7 @@ pub fn parse_opencode(
                 .unwrap_or(false)
         })
         .collect();
-    (filtered, dirty)
+    (filtered, status)
 }
 
 /// Isolates errors per DB so one corrupt/locked DB does not hide healthy DBs.

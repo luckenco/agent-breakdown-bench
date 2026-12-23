@@ -1,3 +1,4 @@
+mod activity;
 mod aggregate;
 mod cache;
 mod cli;
@@ -5,89 +6,71 @@ mod model;
 mod parsers;
 mod pricing;
 mod render_once;
+mod snapshot;
 mod tui;
 
 #[cfg(test)]
 mod tests;
 
+use activity::ActivityIndex;
 use aggregate::build_ranges;
 use cache::AppCache;
 use chrono::Duration;
 use cli::{metric_from_idx, parse_args};
 use model::{
-    day_key_from_date, today_local, tz_fingerprint, DayKey, Harness, SessionRecord, MAX_RANGE_DAYS,
-    RANGE_DAYS,
+    day_key_from_date, today_local, DayKey, Harness, MAX_RANGE_DAYS, RANGE_DAYS,
 };
 use parsers::{antigravity, claude, codex, opencode, pi, session_files};
-use pricing::{home_dir, traces_root, PricingCatalog};
+use pricing::PricingCatalog;
+use snapshot::Inputs;
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::time::Instant;
 
-fn load_sessions(sessions_dir: Option<&PathBuf>) -> (chrono::NaiveDate, Vec<SessionRecord>, f64) {
+fn load_activity(sessions_dir: Option<&PathBuf>) -> (chrono::NaiveDate, ActivityIndex, f64) {
     let t0 = Instant::now();
     let today = today_local();
     let start_cutoff_day = day_key_from_date(today - Duration::days(MAX_RANGE_DAYS - 1));
-    let sessions = if let Some(dir) = sessions_dir {
+    let activity = if let Some(dir) = sessions_dir {
         let files = session_files(std::slice::from_ref(dir), start_cutoff_day);
-        pi::parse_pi_family(Harness::Pi, &files, &PricingCatalog::load(), &mut HashMap::new()).0
+        let (sessions, _) =
+            pi::parse_pi_family(Harness::Pi, &files, &PricingCatalog::load(), &mut HashMap::new());
+        ActivityIndex::from_sessions(&sessions)
     } else {
-        load_all_sessions(start_cutoff_day)
+        load_all_activity(start_cutoff_day)
     };
-    (today, sessions, t0.elapsed().as_secs_f64() * 1000.0)
+    (today, activity, t0.elapsed().as_secs_f64() * 1000.0)
 }
 
-fn load_all_sessions(start_cutoff_day: DayKey) -> Vec<SessionRecord> {
-    let home = home_dir();
-    let traces = traces_root();
+fn load_all_activity(start_cutoff_day: DayKey) -> ActivityIndex {
+    let (inputs, pricing, index) = Inputs::discover(start_cutoff_day);
+    if let Some(index) = index {
+        return index;
+    }
 
-    let pi_roots = [home.join(".pi/agent/sessions"), traces.join("pi/sessions")];
-    let omp_roots = [home.join(".omp/agent/sessions"), traces.join("omp/sessions")];
-    let ag_roots = [
-        home.join(".gemini/antigravity-cli/brain"),
-        home.join(".gemini/antigravity/brain"),
-        traces.join("antigravity-cli/transcripts"),
-        traces.join("antigravity/transcripts"),
-    ];
-    let claude_roots = [home.join(".claude/projects"), traces.join("claude/projects")];
-
-    // Discovery depends only on the cutoff, not on pricing or cached events. Keep
-    // cache I/O on the calling thread while workers enumerate and stat the leaves.
-    let mut pi_files = Vec::new();
-    let mut omp_files = Vec::new();
-    let mut claude_files = Vec::new();
-    let mut ag_files = Vec::new();
-    let (pricing, mut cache) = rayon::in_place_scope(|scope| {
-        scope.spawn(|_| pi_files = session_files(&pi_roots, start_cutoff_day));
-        scope.spawn(|_| omp_files = session_files(&omp_roots, start_cutoff_day));
-        scope.spawn(|_| claude_files = session_files(&claude_roots, start_cutoff_day));
-        scope.spawn(|_| ag_files = antigravity::transcript_files(&ag_roots, start_cutoff_day));
-
-        let pricing = PricingCatalog::load_cached();
-        let cache = AppCache::load(pricing.fingerprint, tz_fingerprint());
-        (pricing, cache)
-    });
-
+    let mut cache = AppCache::load(inputs.pricing, inputs.tz);
     let (
         (pi_s, d_pi),
         (
             (omp_s, d_omp),
             (
-                (codex_s, d_codex),
+                (codex_s, d_codex, rollouts),
                 ((ag_s, d_ag), ((claude_s, d_claude), (oc_s, d_oc))),
             ),
         ),
     ) = rayon::join(
-        || pi::parse_pi_family(Harness::Pi, &pi_files, &pricing, &mut cache.pi_files),
+        || pi::parse_pi_family(Harness::Pi, &inputs.pi, &pricing, &mut cache.pi_files),
         || {
             rayon::join(
-                || pi::parse_pi_family(Harness::Omp, &omp_files, &pricing, &mut cache.omp_files),
+                || pi::parse_pi_family(Harness::Omp, &inputs.omp, &pricing, &mut cache.omp_files),
                 || {
                     rayon::join(
                         || {
                             codex::parse_codex(
                                 start_cutoff_day,
+                                &inputs.codex_dbs,
+                                &inputs.histories,
                                 &pricing,
                                 &mut cache.codex_dbs,
                                 &mut cache.codex_histories,
@@ -99,7 +82,7 @@ fn load_all_sessions(start_cutoff_day: DayKey) -> Vec<SessionRecord> {
                             rayon::join(
                                 || {
                                     antigravity::parse_antigravity(
-                                        &ag_files,
+                                        &inputs.ag,
                                         &pricing,
                                         &mut cache.antigravity_files,
                                     )
@@ -108,7 +91,7 @@ fn load_all_sessions(start_cutoff_day: DayKey) -> Vec<SessionRecord> {
                                     rayon::join(
                                         || {
                                             claude::parse_claude(
-                                                &claude_files,
+                                                &inputs.claude,
                                                 &pricing,
                                                 &mut cache.claude_files,
                                             )
@@ -116,6 +99,7 @@ fn load_all_sessions(start_cutoff_day: DayKey) -> Vec<SessionRecord> {
                                         || {
                                             opencode::parse_opencode(
                                                 start_cutoff_day,
+                                                &inputs.opencode_dbs,
                                                 &pricing,
                                                 &mut cache.opencode_dbs,
                                             )
@@ -130,21 +114,17 @@ fn load_all_sessions(start_cutoff_day: DayKey) -> Vec<SessionRecord> {
         },
     );
 
-    drop((pi_files, omp_files, claude_files, ag_files));
-    let mut sessions = Vec::with_capacity(
-        pi_s.len() + codex_s.len() + ag_s.len() + claude_s.len() + omp_s.len() + oc_s.len(),
-    );
-    sessions.extend(pi_s);
-    sessions.extend(codex_s);
-    sessions.extend(ag_s);
-    sessions.extend(claude_s);
-    sessions.extend(omp_s);
-    sessions.extend(oc_s);
+    let statuses = [d_pi, d_omp, d_codex, d_ag, d_claude, d_oc];
+    let saved = !statuses.iter().any(|s| s.dirty) || cache.save().is_ok();
+    drop(cache);
 
-    if d_pi || d_omp || d_codex || d_ag || d_claude || d_oc {
-        cache.save();
+    let batches = [pi_s, codex_s, ag_s, claude_s, omp_s, oc_s];
+    let index = ActivityIndex::from_sessions(batches.iter().flatten());
+    if saved && !statuses.iter().any(|s| s.failed) {
+        inputs.save(rollouts, index)
+    } else {
+        index
     }
-    sessions
 }
 
 fn snapshot_dimensions() -> (u16, u16) {
@@ -171,13 +151,13 @@ fn main() {
         }
     };
 
-    let (today, sessions, load_ms) = load_sessions(opts.sessions_dir.as_ref());
+    let (today, activity, load_ms) = load_activity(opts.sessions_dir.as_ref());
 
     let interactive =
         !opts.once && !opts.ascii && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
 
     if opts.ascii {
-        let ranges = build_ranges(&sessions, today, &opts.harness_filter, opts.group_mode);
+        let ranges = build_ranges(&activity, today, &opts.harness_filter, opts.group_mode);
         let days = RANGE_DAYS[opts.range_idx];
         let metric = metric_from_idx(opts.mode_idx);
         let output = render_once::render_once_ascii(
@@ -194,7 +174,7 @@ fn main() {
     if !interactive {
         let (w, h) = snapshot_dimensions();
         let output = tui::render_once_snapshot(
-            sessions,
+            activity,
             today,
             opts.sessions_dir,
             opts.range_idx,
@@ -210,7 +190,7 @@ fn main() {
     }
 
     let app = tui::app::App::new(
-        sessions,
+        activity,
         today,
         opts.sessions_dir,
         opts.range_idx,

@@ -128,8 +128,8 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) -> bool {
             app.day_focus = !app.day_focus;
         }
         KeyCode::Char('r') | KeyCode::Char('R') => {
-            let (today, sessions, ms) = crate::load_sessions(app.sessions_dir.as_ref());
-            app.replace_data(sessions, today, ms);
+            let (today, activity, ms) = crate::load_activity(app.sessions_dir.as_ref());
+            app.replace_data(activity, today, ms);
         }
         _ => {}
     }
@@ -181,7 +181,7 @@ pub fn run_interactive(mut app: App) -> io::Result<()> {
 /// Renders a crisp non-interactive truecolor ANSI snapshot using ratatui's TestBackend.
 #[allow(clippy::too_many_arguments)]
 pub fn render_once_snapshot(
-    sessions: Vec<crate::model::SessionRecord>,
+    activity: crate::activity::ActivityIndex,
     today: chrono::NaiveDate,
     sessions_dir: Option<PathBuf>,
     range_idx: usize,
@@ -193,7 +193,7 @@ pub fn render_once_snapshot(
     height: u16,
 ) -> String {
     let mut app = App::new(
-        sessions,
+        activity,
         today,
         sessions_dir,
         range_idx,

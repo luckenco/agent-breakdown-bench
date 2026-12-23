@@ -5,7 +5,8 @@ use crate::model::{
 };
 use crate::parsers::json::{project, Object};
 use crate::parsers::{
-    first_positive_number, for_each_line_bytes, has_unicode_escape, parse_json_value_date, WalkedFile,
+    first_positive_number, for_each_line_bytes, has_unicode_escape, parse_json_value_date, ScanStatus,
+    WalkedFile,
 };
 use crate::pricing::PricingCatalog;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
@@ -21,7 +22,7 @@ pub fn parse_pi_family(
     ordered_files: &[WalkedFile],
     pricing: &PricingCatalog,
     cache: &mut HashMap<String, CachedPiFile>,
-) -> (Vec<SessionRecord>, bool) {
+) -> (Vec<SessionRecord>, ScanStatus) {
     let mut to_parse = Vec::new();
     for wf in ordered_files {
         let key = wf.path.to_string_lossy();
@@ -117,7 +118,7 @@ pub fn parse_pi_family(
         sessions.push(session);
     }
 
-    (sessions, dirty)
+    (sessions, ScanStatus { dirty, failed: !failed_keys.is_empty() })
 }
 
 fn parse_pi_filename_day(path: &Path) -> Option<DayKey> {

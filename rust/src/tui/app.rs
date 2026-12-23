@@ -1,6 +1,7 @@
+use crate::activity::ActivityIndex;
 use crate::aggregate::{build_ranges, graph_metric_for_range, RangeData};
 use crate::cli::metric_from_idx;
-use crate::model::{GroupMode, Metric, SessionRecord, RANGE_DAYS};
+use crate::model::{GroupMode, Metric, RANGE_DAYS};
 use chrono::NaiveDate;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,7 +25,7 @@ pub struct NavSnapshot {
 }
 
 pub struct App {
-    pub sessions: Vec<SessionRecord>,
+    pub activity: ActivityIndex,
     pub today: NaiveDate,
     pub sessions_dir: Option<PathBuf>,
     pub range_idx: usize,
@@ -46,7 +47,7 @@ pub struct App {
 impl App {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        sessions: Vec<SessionRecord>,
+        activity: ActivityIndex,
         today: NaiveDate,
         sessions_dir: Option<PathBuf>,
         range_idx: usize,
@@ -55,11 +56,11 @@ impl App {
         group_mode: GroupMode,
         last_load_ms: f64,
     ) -> Self {
-        let ranges = build_ranges(&sessions, today, &harness_filter, group_mode);
+        let ranges = build_ranges(&activity, today, &harness_filter, group_mode);
         let days = RANGE_DAYS[range_idx];
         let selected_day_idx = ranges[&days].days.len().saturating_sub(1);
         Self {
-            sessions,
+            activity,
             today,
             sessions_dir,
             range_idx,
@@ -102,7 +103,7 @@ impl App {
     }
 
     pub fn rebuild_ranges(&mut self) {
-        self.ranges = build_ranges(&self.sessions, self.today, &self.harness_filter, self.group_mode);
+        self.ranges = build_ranges(&self.activity, self.today, &self.harness_filter, self.group_mode);
         self.clamp_selection();
     }
 
@@ -267,13 +268,13 @@ impl App {
         false
     }
 
-    pub fn replace_data(&mut self, sessions: Vec<SessionRecord>, today: NaiveDate, load_ms: f64) {
+    pub fn replace_data(&mut self, activity: ActivityIndex, today: NaiveDate, load_ms: f64) {
         let prev_date = self
             .current_range()
             .days
             .get(self.selected_day_idx)
             .map(|d| d.date);
-        self.sessions = sessions;
+        self.activity = activity;
         self.today = today;
         self.last_load_ms = load_ms;
         self.status_msg = Some(format!("refreshed in {load_ms:.0}ms"));

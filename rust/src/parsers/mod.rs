@@ -57,10 +57,24 @@ pub fn stamp_day_key(stamp: FileStamp) -> Option<DayKey> {
     day_key_from_epoch_ms(ms)
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WalkedFile {
     pub path: PathBuf,
     pub stamp: FileStamp,
+}
+
+impl WalkedFile {
+    pub fn stat(path: PathBuf) -> Option<Self> {
+        let stamp = file_stamp(&path)?;
+        Some(Self { path, stamp })
+    }
+}
+
+/// A partial scan may update individual cache entries, but must never
+/// publish an activity index that would suppress retrying failed reads.
+pub struct ScanStatus {
+    pub dirty: bool,
+    pub failed: bool,
 }
 
 /// Pi, OMP and Claude use the first eligible file per stem. Visit roots in

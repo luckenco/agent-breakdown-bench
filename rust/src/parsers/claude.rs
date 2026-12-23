@@ -6,7 +6,7 @@ use crate::model::{
 use crate::parsers::json::{project, Object};
 use crate::parsers::{
     canonical_session_stem, first_positive_number, for_each_line_bytes, has_unicode_escape,
-    WalkedFile,
+    ScanStatus, WalkedFile,
 };
 use crate::pricing::PricingCatalog;
 use memchr::memmem;
@@ -21,7 +21,7 @@ pub fn parse_claude(
     ordered_files: &[WalkedFile],
     pricing: &PricingCatalog,
     cache: &mut HashMap<String, CachedClaudeFile>,
-) -> (Vec<SessionRecord>, bool) {
+) -> (Vec<SessionRecord>, ScanStatus) {
     let mut to_parse = Vec::new();
     for wf in ordered_files {
         let key = wf.path.to_string_lossy();
@@ -102,7 +102,7 @@ pub fn parse_claude(
         }
     }
 
-    (sessions, dirty)
+    (sessions, ScanStatus { dirty, failed: !failed_keys.is_empty() })
 }
 
 #[derive(Default, Deserialize)]

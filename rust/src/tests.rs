@@ -1,3 +1,4 @@
+use crate::activity::ActivityIndex;
 use crate::cache::{AppCache, DbStamp};
 use crate::model::{day_key_from_date, today_local, Harness};
 use crate::parsers::{antigravity, claude, codex, opencode, pi, session_files};
@@ -142,7 +143,7 @@ fn pi_nullish_fallback_unicode_escape_and_identity_replay() {
     // Cold parse
     let files = || session_files(std::slice::from_ref(&dir), cutoff);
     let (sessions_cold, dirty1) = pi::parse_pi_family(Harness::Pi, &files(), &pricing, &mut cache);
-    assert!(dirty1);
+    assert!(dirty1.dirty && !dirty1.failed);
     let total_tok_cold: u64 = sessions_cold.iter().flat_map(|s| s.activity_by_day.values()).map(|a| a.tokens).sum();
     let total_cost_cold: f64 = sessions_cold.iter().flat_map(|s| s.activity_by_day.values()).map(|a| a.total_cost).sum();
     assert_eq!(total_tok_cold, 700, "nullish fallback + unicode escape must yield 700 and dup-1 must be deduped");
@@ -150,7 +151,7 @@ fn pi_nullish_fallback_unicode_escape_and_identity_replay() {
 
     // Warm cache replay must preserve identical cross-file dedup!
     let (sessions_warm, dirty2) = pi::parse_pi_family(Harness::Pi, &files(), &pricing, &mut cache);
-    assert!(!dirty2);
+    assert!(!dirty2.dirty && !dirty2.failed);
     let total_tok_warm: u64 = sessions_warm.iter().flat_map(|s| s.activity_by_day.values()).map(|a| a.tokens).sum();
     assert_eq!(total_tok_warm, 700);
 
@@ -337,7 +338,7 @@ fn unreadable_or_corrupt_zst_evicts_stale_cache_and_is_not_cached() {
     let mut cache = HashMap::new();
     let files = || session_files(std::slice::from_ref(&dir), cutoff);
     let (s1, d1) = pi::parse_pi_family(Harness::Pi, &files(), &pricing, &mut cache);
-    assert!(d1);
+    assert!(d1.dirty && !d1.failed);
     assert_eq!(s1[0].activity_by_day.values().map(|a| a.tokens).sum::<u64>(), 300);
 
     // Replace with corrupt zstd bytes and advance mtime so cache misses.
@@ -347,7 +348,8 @@ fn unreadable_or_corrupt_zst_evicts_stale_cache_and_is_not_cached() {
 
     let (s2, d2) = pi::parse_pi_family(Harness::Pi, &files(), &pricing, &mut cache);
     assert!(s2.is_empty(), "failed reparse must not replay stale cached entry");
-    assert!(d2, "evicting stale entry marks cache dirty");
+    assert!(d2.dirty, "evicting stale entry marks cache dirty");
+    assert!(d2.failed, "failed reads must not publish a warm index");
     assert!(cache.is_empty(), "corrupt zst must be evicted and not re-cached");
 
     let _ = fs::remove_dir_all(&dir);
@@ -404,8 +406,8 @@ fn model_switch_preserves_prior_days_and_idle_models() {
     session.add(last, "one", 1, 10, 0.125);
     session.note_model("idle");
 
-    let sessions = [session];
-    let by_model = build_ranges(&sessions, today, "all", GroupMode::Model);
+    let activity = ActivityIndex::from_sessions([&session]);
+    let by_model = build_ranges(&activity, today, "all", GroupMode::Model);
     let month = &by_model[&30];
     assert_eq!(month.sessions, 1);
     assert_eq!(month.group_sessions["idle"], 1);
@@ -418,7 +420,7 @@ fn model_switch_preserves_prior_days_and_idle_models() {
     assert_eq!(week.group_tokens["one"], 210);
     assert_eq!(week.group_cost["one"], 0.625);
     assert_eq!(week.days.last().unwrap().messages_by_key["two"], 3);
-    let by_harness = build_ranges(&sessions, today, "all", GroupMode::Harness);
+    let by_harness = build_ranges(&activity, today, "all", GroupMode::Harness);
     assert_eq!(by_harness[&7].group_tokens["omp"], 510);
     assert_eq!(by_harness[&30].group_cost["omp"], 1.875);
 }
@@ -432,7 +434,7 @@ fn tui_app_navigation_drilldown_and_render_sizes() {
     let dk = day_key_from_date(today);
     let mut session = SessionRecord::new(Harness::Pi, dk);
     session.add(dk, "openai/gpt-6.2-sol", 4, 1500, 0.42);
-    let sessions = vec![session];
+    let sessions = ActivityIndex::from_sessions([&session]);
 
     let mut app = App::new(sessions.clone(), today, None, 1, 0, "all".into(), GroupMode::Harness, 12.3);
     assert_eq!(app.current_days(), 30);
@@ -471,7 +473,7 @@ fn tui_app_navigation_drilldown_and_render_sizes() {
     }
     // Inspect plain TestBackend buffer text for exact row-level assertions (no ANSI noise).
     fn render_plain_lines(
-        sessions: &[SessionRecord],
+        sessions: &ActivityIndex,
         today: chrono::NaiveDate,
         range_idx: usize,
         mode_idx: usize,
@@ -480,7 +482,7 @@ fn tui_app_navigation_drilldown_and_render_sizes() {
         h: u16,
     ) -> Vec<String> {
         use ratatui::{backend::TestBackend, Terminal};
-        let mut a = App::new(sessions.to_vec(), today, None, range_idx, mode_idx, "all".into(), group_mode, 12.3);
+        let mut a = App::new(sessions.clone(), today, None, range_idx, mode_idx, "all".into(), group_mode, 12.3);
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| crate::tui::ui::render(f, &mut a)).unwrap();
         let buf = term.backend().buffer();
@@ -533,7 +535,7 @@ fn tui_app_navigation_drilldown_and_render_sizes() {
     modal_app.table_offset = 10;
     modal_app.ensure_row_visible(5);
     assert_eq!(modal_app.table_offset, 0);
-    modal_app.sessions.clear();
+    modal_app.activity = ActivityIndex::default();
     modal_app.rebuild_ranges();
     modal_app.ensure_row_visible(5);
     assert_eq!(modal_app.table_offset, 0);
@@ -560,7 +562,7 @@ fn tui_app_navigation_drilldown_and_render_sizes() {
     ref_app.selected_day_idx = 29; // today
     let prev_date = ref_app.current_range().days[29].date;
     let tomorrow = today + chrono::Duration::days(1);
-    ref_app.replace_data(Vec::new(), tomorrow, 3.0);
+    ref_app.replace_data(ActivityIndex::default(), tomorrow, 3.0);
     assert!(ref_app.detail_key.is_none(), "disappeared model must close detail modal");
     assert_eq!(ref_app.selected_day_idx, 28, "calendar date must shift from idx 29 to 28 across midnight");
     assert_eq!(ref_app.current_range().days[ref_app.selected_day_idx].date, prev_date);

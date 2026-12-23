@@ -1,44 +1,53 @@
 use crate::cache::{
-    CachedCodexDb, CachedCodexHistory, CachedCodexRollout, CachedCodexThread,
+    CachedCodexDb, CachedCodexHistory, CachedCodexRollout, CachedCodexThread, DbStamp,
 };
 use crate::model::{
     day_key_from_epoch_ms, model_key_from_parts, DayKey, Harness, SessionRecord,
 };
 use crate::parsers::json::{project, Object};
 use crate::parsers::{
-    db_stamp, file_stamp, first_positive_number, for_each_line_bytes, has_unicode_escape,
-    open_sqlite_readonly,
+    first_positive_number, for_each_line_bytes, has_unicode_escape, open_sqlite_readonly, ScanStatus,
+    WalkedFile,
 };
-use crate::pricing::{home_dir, traces_root, PricingCatalog};
+use crate::pricing::{traces_root, PricingCatalog};
 use memchr::memmem;
 use rayon::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+/// Remember the requested path as well as the chosen leaf. A newly created
+/// plain file overrides a compressed copy, even if the latter hasn't changed.
+#[derive(Serialize, Deserialize)]
+pub struct RolloutSource {
+    requested: String,
+    resolved: Option<WalkedFile>,
+}
+
+pub fn rollouts_match(sources: &[RolloutSource], traces: &Path) -> bool {
+    sources.par_iter().all(|source| {
+        resolve_codex_rollout_file(&source.requested, traces) == source.resolved
+    })
+}
+
 pub fn parse_codex(
     start_cutoff_day: DayKey,
+    dbs: &[(PathBuf, DbStamp)],
+    histories: &[WalkedFile],
     pricing: &PricingCatalog,
     db_cache: &mut HashMap<String, CachedCodexDb>,
     history_cache: &mut HashMap<String, CachedCodexHistory>,
     rollout_cache: &mut HashMap<String, CachedCodexRollout>,
     thread_splits_cache: &mut HashMap<String, [f64; 5]>,
-) -> (Vec<SessionRecord>, bool) {
+) -> (Vec<SessionRecord>, ScanStatus, Vec<RolloutSource>) {
     let mut dirty = false;
-    let home = home_dir();
+    let mut failed = false;
     let traces = traces_root();
 
-    let db_paths = [
-        home.join(".codex/state_5.sqlite"),
-        traces.join("codex/state_5.sqlite"),
-    ];
-
     let mut threads_by_id: HashMap<String, CachedCodexThread> = HashMap::new();
-    for db_path in &db_paths {
-        let Some(stamp) = db_stamp(db_path) else {
-            continue;
-        };
+    for (db_path, stamp) in dbs {
+        let stamp = *stamp;
         let key = db_path.to_string_lossy().into_owned();
         let threads = if let Some(hit) = db_cache.get(&key).filter(|c| c.stamp == stamp) {
             hit.threads.clone()
@@ -53,6 +62,7 @@ pub fn parse_codex(
             dirty = true;
             loaded
         } else {
+            failed = true;
             continue;
         };
 
@@ -67,18 +77,10 @@ pub fn parse_codex(
         }
     }
 
-    let history_paths = [
-        home.join(".codex/history.jsonl"),
-        traces.join("codex/history.jsonl"),
-        traces.join("codex/history.jsonl.zst"),
-    ];
-
     let mut prompts_by_session: HashMap<String, Vec<i64>> = HashMap::new();
     let mut seen_prompts: HashSet<(String, u64)> = HashSet::new();
-    for hp in &history_paths {
-        let Some(stamp) = file_stamp(hp) else {
-            continue;
-        };
+    for WalkedFile { path: hp, stamp } in histories {
+        let stamp = *stamp;
         let key = hp.to_string_lossy().into_owned();
         let prompts = if let Some(hit) = history_cache.get(&key).filter(|c| c.stamp == stamp) {
             hit.prompts.clone()
@@ -93,6 +95,7 @@ pub fn parse_codex(
             dirty = true;
             loaded
         } else {
+            failed = true;
             continue;
         };
 
@@ -115,85 +118,63 @@ pub fn parse_codex(
     }
     active_threads.sort_by(|a, b| a.id.cmp(&b.id));
 
-    // Resolve rollout files needing scan (keyed on (resolved_path, mtime_nanos, size)).
-    let mut missing_rollouts: Vec<(String, String, PathBuf, crate::cache::FileStamp, f64)> =
-        Vec::new();
-    let mut seen_rollout_paths: HashSet<String> = HashSet::new();
-    for thread in &active_threads {
-        if thread.tokens_used <= 0.0 {
-            continue;
-        }
-        let Some(resolved) = resolve_codex_rollout_file(&thread.rollout_path, &traces) else {
-            continue;
-        };
-        let rkey = resolved.to_string_lossy().into_owned();
-        let Some(stamp) = file_stamp(&resolved) else {
-            continue;
-        };
-        let cache_hit = rollout_cache
-            .get(&rkey)
-            .map(|c| c.stamp == stamp)
-            .unwrap_or(false);
-        if !cache_hit && seen_rollout_paths.insert(rkey.clone()) {
-            missing_rollouts.push((
-                thread.id.clone(),
-                rkey,
-                resolved,
-                stamp,
-                thread.tokens_used,
-            ));
+    // Use the very same resolution and stamp for the scan and its dependencies.
+    let rollouts: Vec<_> = active_threads
+        .iter_mut()
+        .map(|thread| {
+            let requested = if thread.tokens_used > 0.0 {
+                std::mem::take(&mut thread.rollout_path)
+            } else {
+                String::new()
+            };
+            let resolved = resolve_codex_rollout_file(&requested, &traces);
+            RolloutSource { requested, resolved }
+        })
+        .collect();
+    let mut missing = Vec::new();
+    let mut seen_paths = HashSet::new();
+    for (thread, source) in active_threads.iter().zip(&rollouts) {
+        let Some(file) = &source.resolved else { continue };
+        let key = file.path.to_string_lossy();
+        if !rollout_cache.get(key.as_ref()).is_some_and(|c| c.stamp == file.stamp)
+            && seen_paths.insert(file.path.as_os_str())
+        {
+            missing.push((thread, file));
         }
     }
 
-    let mut failed_rollouts: HashSet<String> = HashSet::new();
-    if !missing_rollouts.is_empty() {
-        let scanned: Vec<(String, String, Option<CachedCodexRollout>)> = missing_rollouts
-            .par_iter()
-            .map(|(tid, rkey, path, stamp, expected)| {
-                let res = scan_codex_rollout_split(path, *expected).map(|split| {
-                    CachedCodexRollout {
-                        stamp: *stamp,
-                        split,
-                    }
-                });
-                (tid.clone(), rkey.clone(), res)
-            })
-            .collect();
-        for (tid, k, v) in scanned {
-            if let Some(cr) = v {
-                thread_splits_cache.insert(tid, cr.split);
-                rollout_cache.insert(k, cr);
-                dirty = true;
-            } else {
-                if rollout_cache.remove(&k).is_some() {
-                    dirty = true;
-                }
-                failed_rollouts.insert(k);
-            }
+    let scanned: Vec<_> = missing
+        .into_par_iter()
+        .map(|(thread, file)| {
+            let split = scan_codex_rollout_split(&file.path, thread.tokens_used);
+            (thread, file, split)
+        })
+        .collect();
+    for (thread, file, split) in scanned {
+        let key = file.path.to_string_lossy();
+        if let Some(split) = split {
+            thread_splits_cache.insert(thread.id.clone(), split);
+            rollout_cache.insert(key.into_owned(), CachedCodexRollout { stamp: file.stamp, split });
+            dirty = true;
+        } else {
+            dirty |= rollout_cache.remove(key.as_ref()).is_some();
+            failed = true;
         }
     }
 
     let mut sessions = Vec::with_capacity(active_threads.len());
-    for thread in active_threads {
+    for (thread, source) in active_threads.into_iter().zip(&rollouts) {
         let Some(start_day) = day_key_from_epoch_ms(thread.created_ms) else {
             continue;
         };
-        let split_opt = if thread.tokens_used > 0.0 {
-            if let Some(p) = resolve_codex_rollout_file(&thread.rollout_path, &traces) {
-                let rkey = p.to_string_lossy();
-                if failed_rollouts.contains(rkey.as_ref()) {
-                    None
-                } else {
-                    let cur_stamp = file_stamp(&p);
-                    rollout_cache
-                        .get(rkey.as_ref())
-                        .filter(|c| cur_stamp == Some(c.stamp))
-                        .map(|c| c.split)
-                }
-            } else {
-                // Only fall back to thread-ID split cache when the rollout file no longer exists on disk.
-                thread_splits_cache.get(&thread.id).copied()
-            }
+        let split_opt = if let Some(file) = &source.resolved {
+            rollout_cache
+                .get(file.path.to_string_lossy().as_ref())
+                .filter(|c| c.stamp == file.stamp)
+                .map(|c| c.split)
+        } else if thread.tokens_used > 0.0 {
+            // Fall back only if no rollout file exists, never after a failed scan.
+            thread_splits_cache.get(&thread.id).copied()
         } else {
             None
         };
@@ -236,7 +217,7 @@ pub fn parse_codex(
         sessions.push(session);
     }
 
-    (sessions, dirty)
+    (sessions, ScanStatus { dirty, failed }, rollouts)
 }
 
 fn read_codex_sqlite_threads(db_path: &Path) -> Option<Vec<CachedCodexThread>> {
@@ -350,26 +331,16 @@ fn read_codex_history(path: &Path) -> Option<Vec<(String, i64, u64)>> {
     Some(out)
 }
 
-fn resolve_codex_rollout_file(rollout_path: &str, traces_root: &Path) -> Option<PathBuf> {
+fn resolve_codex_rollout_file(rollout_path: &str, traces_root: &Path) -> Option<WalkedFile> {
     if rollout_path.is_empty() {
         return None;
     }
-    let p = Path::new(rollout_path);
-    if p.exists() {
-        return Some(p.to_path_buf());
-    }
-    let zst = PathBuf::from(format!("{rollout_path}.zst"));
-    if zst.exists() {
-        return Some(zst);
-    }
-    let base = p.file_name()?.to_str()?;
-    let trace_zst = traces_root
-        .join("codex/sessions")
-        .join(format!("{base}.zst"));
-    if trace_zst.exists() {
-        return Some(trace_zst);
-    }
-    None
+    WalkedFile::stat(PathBuf::from(rollout_path))
+        .or_else(|| WalkedFile::stat(PathBuf::from(format!("{rollout_path}.zst"))))
+        .or_else(|| {
+            let base = Path::new(rollout_path).file_name()?.to_str()?;
+            WalkedFile::stat(traces_root.join("codex/sessions").join(format!("{base}.zst")))
+        })
 }
 
 fn scan_codex_rollout_split(path: &Path, expected_tokens: f64) -> Option<[f64; 5]> {
