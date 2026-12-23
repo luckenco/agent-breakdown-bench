@@ -404,12 +404,12 @@ test "multi-model session shares normalize consistently and model-less dated ses
         models_used: ["openai/m1", "openai/m2"],
         days: [],
     }
-    let r_multi = build_all_ranges([multi], today, "all", .Model)
-    assert r_multi.r7.sessions == 1
-    let (entries, denom) = group_entries_for_kind(r_multi.r7, .Sessions)
+    let r_multi = build_range([multi], today, 7, "all", .Model)
+    assert r_multi.sessions == 1
+    let (entries, denom) = group_entries_for_kind(r_multi, .Sessions)
     assert entries.len() == 2
     assert denom == 2.0
-    let cli_multi = render_cli_once_ascii(r_multi, 0, 1, "all", .Model, 96)
+    let cli_multi = render_cli_once_ascii(r_multi, 1, "all", .Model, 96)
     assert cli_multi.contains("50%") && !cli_multi.contains("100%")
 
     // Model-less dated session: active day renders in OTHER_RGB (not EMPTY_CELL), CLI shows unattributed count
@@ -419,11 +419,11 @@ test "multi-model session shares normalize consistently and model-less dated ses
         models_used: [],
         days: [],
     }
-    let r_ml = build_all_ranges([modelless], today, "all", .Model)
-    let pal = choose_palette(r_ml.r7, .Sessions, .Model, 6)
-    let day_col = day_mixed_color(r_ml.r7.days[6], pal, .Sessions)
+    let r_ml = build_range([modelless], today, 7, "all", .Model)
+    let pal = choose_palette(r_ml, .Sessions, .Model, 6)
+    let day_col = day_mixed_color(r_ml.days[6], pal, .Sessions)
     assert day_col == OTHER_RGB && day_col != EMPTY_CELL
-    let cli_ml = render_cli_once_ascii(r_ml, 0, 1, "all", .Model, 96)
+    let cli_ml = render_cli_once_ascii(r_ml, 1, "all", .Model, 96)
     assert cli_ml.contains("sessions recorded, no model attribution")
     assert cli_ml.contains("unattributed")
 
@@ -444,18 +444,18 @@ test "multi-model session shares normalize consistently and model-less dated ses
             days: [],
         })
     }
-    let r_mix = build_all_ranges(mixed.view_of(), today, "all", .Model)
-    assert r_mix.r7.sessions == 10
-    let (mix_entries, mix_denom) = group_entries_for_kind(r_mix.r7, .Sessions)
+    let r_mix = build_range(mixed.view_of(), today, 7, "all", .Model)
+    assert r_mix.sessions == 10
+    let (mix_entries, mix_denom) = group_entries_for_kind(r_mix, .Sessions)
     assert mix_entries.len() == 1 && mix_denom == 10.0
-    let mix_pal = choose_palette(r_mix.r7, .Sessions, .Model, 6)
-    let segs = build_share_segments(r_mix.r7, mix_pal, .Sessions)
+    let mix_pal = choose_palette(r_mix, .Sessions, .Model, 6)
+    let segs = build_share_segments(r_mix, mix_pal, .Sessions)
     assert segs.len() == 2
     assert segs[0].weight == 1.0
     assert segs[1].weight == 9.0 && segs[1].color == OTHER_RGB && segs[1].label == "unattributed"
     let bar_px = allocate_bar_widths([segs[0].weight, segs[1].weight], 100, 4)
     assert bar_px.len() == 2 && bar_px[0] == 10 && bar_px[1] == 90
-    let cli_mix = render_cli_once_ascii(r_mix, 0, 1, "all", .Model, 96)
+    let cli_mix = render_cli_once_ascii(r_mix, 1, "all", .Model, 96)
     assert cli_mix.contains("10%") && cli_mix.contains("unattributed")
 }
 
@@ -837,7 +837,7 @@ test "B7 regression: cost summation dust and >2^53 integer tokens do not create 
     for i in 0..segs_cost.len() {
         assert segs_cost[i].label != "unattributed"
     }
-    let cli_cost = render_cli_once_ascii(ranges, 0, 3, "all", .Model, 96)
+    let cli_cost = render_cli_once_ascii(ranges.r7, 3, "all", .Model, 96)
     assert !cli_cost.contains("unattributed")
 
     // Exact u64 attribution above 2^53 (2^53 + 1 + 1 == total_tokens): zero phantom unattributed share!
@@ -848,7 +848,7 @@ test "B7 regression: cost summation dust and >2^53 integer tokens do not create 
     for i in 0..segs_tok.len() {
         assert segs_tok[i].label != "unattributed"
     }
-    let cli_tok = render_cli_once_ascii(ranges, 0, 0, "all", .Model, 96)
+    let cli_tok = render_cli_once_ascii(ranges.r7, 0, "all", .Model, 96)
     assert !cli_tok.contains("unattributed")
 
     // Exact U128 accumulation: 7 groups of 2^62 tokens (sum = 7*2^62 > u64::MAX) MUST preserve

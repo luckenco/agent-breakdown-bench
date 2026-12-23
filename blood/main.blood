@@ -147,8 +147,10 @@ pub fn main() -> u8 {
         // `--once`, `--ascii`, or non-TTY stdin/stdout: print exact CLI text/ANSI breakdown and exit cleanly.
         let interactive_tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
         if opts.once || opts.ascii_mode || !interactive_tty {
-            let ranges = build_all_ranges(ds.sessions.view_of(), ds.today_day_num, opts.harness_filter, opts.group_mode)
-            let out = render_cli_once_ascii(ranges, opts.range_idx, opts.mode_idx, opts.harness_filter, opts.group_mode, 96)
+            let range = build_range(
+                ds.sessions.view_of(), ds.today_day_num, RANGE_DAYS[opts.range_idx], opts.harness_filter, opts.group_mode,
+            )
+            let out = render_cli_once_ascii(range, opts.mode_idx, opts.harness_filter, opts.group_mode, 96)
             return write_stdout_checked(out)
         }
 

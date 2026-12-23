@@ -8,3 +8,4 @@
 - **R5 KEEP** ($1.66, 348.7s): Fused strict JSON validation with field extraction and reused validated cursors to eliminate redundant parsing. | score 106.67->102.08, cold1y 646.7->592.6ms, warm1y 17.6->17.6ms, wRSS 24.5MiB
 - **R6 REVERT** ($1.02, 264.8s): Added tail-first scanning for plain Codex rollouts, preserving bounded streaming fallback and full zstd validation. — score 101.45 vs best 102.08 (<1.5% geomean improvement)
 - **R7 KEEP** ($1.68, 435.2s): Cached merged Claude and Codex session snapshots to eliminate warm event replay while retaining real leaf-file stat validation. | score 102.08->93.53, cold1y 592.6->586.4ms, warm1y 17.6->14.9ms, wRSS 15.1MiB
+- **R8 KEEP** ($0.88, 165.1s): Aggregate only the requested date range for CLI snapshots while retaining all four ranges for the interactive TUI. | score 93.53->91.33, cold1y 586.4->577.2ms, warm1y 14.9->14.4ms, wRSS 15.1MiB

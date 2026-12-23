@@ -162,6 +162,23 @@ priv fn harness_allowed(filter: str, harness: str) -> bool {
     false
 }
 
+/// A non-interactive snapshot only needs the selected tab. The TUI keeps all
+/// four ranges ready so switching tabs doesn't need to revisit the sessions.
+pub fn build_range(
+    sessions: [SessionData],
+    today_day_num: i64,
+    num_days: i64,
+    harness_filter: str,
+    group_mode: GroupMode,
+) -> RangeData {
+    let range = build_empty_range(num_days, today_day_num)
+    for i in 0..sessions.len {
+        if !harness_allowed(harness_filter, sessions[i].harness) { continue }
+        accumulate_session_into_range(mut range, sessions[i], group_mode)
+    }
+    range
+}
+
 pub fn build_all_ranges(
     sessions: [SessionData],
     today_day_num: i64,
