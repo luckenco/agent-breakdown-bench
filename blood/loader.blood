@@ -152,192 +152,141 @@ pub fn load_antigravity_cached(
     out
 }
 
-priv fn load_claude_cached(
-    ordered_files: [CachedFileKey],
+priv fn parse_claude_files(
+    files: [CachedFileKey],
     tz: time.TimeZone,
     pricing: PricingCatalog,
-    mut cache: CacheIndex,
-) -> Vec<SessionData> needs { std.sys.Fs, std.tasks.Tasks } {
-    let misses: Vec<CachedFileKey> = []
-    for i in 0..ordered_files.len {
-        let fe = ordered_files[i]
-        let hit = match cache.claude_files.get_view_str(fe.path) {
-            .Some(c) => c.mtime_ns == fe.mtime_ns && c.size == fe.size
-            .None => false
-        }
-        if !hit {
-            misses.push(fe.clone())
-        }
+) -> (bool, Vec<SessionData>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let results: Vec<(bool, ClaudeParsedFile)> = std.tasks.par_map_dynamic(
+        files,
+        4u64,
+        { fe => parse_claude_single_file(fe.path, tz, pricing) },
+    )
+    let all_ok = true
+    let parsed: Vec<ClaudeParsedFile> = Vec.with_capacity(results.len())
+    for result in move results {
+        let (ok, pf) = move result
+        if ok { parsed.push(pf) } else { all_ok = false }
     }
-
-    let failed_paths: Set<str> = Set.new()
-    if !misses.is_empty() {
-        let parsed_misses: Vec<(CachedFileKey, bool, ClaudeParsedFile)> = std.tasks.par_map_dynamic(
-            misses.view_of(),
-            4u64,
-            { fe =>
-                let (ok, res) = parse_claude_single_file(fe.path, tz, pricing)
-                (fe.clone(), ok, res)
-            },
-        )
-        for result in move parsed_misses {
-            let (fe, ok, pf) = move result
-            if !ok {
-                if cache.claude_files.remove(fe.path) is .Some(_) {
-                    cache.dirty = true
-                }
-                failed_paths.insert(fe.path)
-                continue
-            }
-            cache.claude_files.insert(fe.path, CachedClaudeFile {
-                mtime_ns: fe.mtime_ns,
-                size: fe.size,
-                parsed: pf,
-            })
-            cache.dirty = true
-        }
-    }
-
-    let all_parsed: Vec<view ClaudeParsedFile> = Vec.with_capacity(ordered_files.len)
-    for i in 0..ordered_files.len {
-        let fe = ordered_files[i]
-        if failed_paths.contains(fe.path) { continue }
-        if cache.claude_files.get_view_str(fe.path) is .Some(c) {
-            if c.mtime_ns == fe.mtime_ns && c.size == fe.size {
-                let parsed: view ClaudeParsedFile = c.parsed
-                all_parsed.push(parsed)
-            }
-        }
-    }
-    merge_claude_parsed_files(all_parsed.view_of())
+    (all_ok, merge_claude_parsed_files(move parsed))
 }
 
-priv fn load_codex_cached(
+priv fn codex_rollouts_match(
+    home: str,
+    rollouts: [CachedRollout],
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let matches: Vec<bool> = std.tasks.par_map_dynamic(rollouts, 32u64, { item =>
+        let (ok, file) = resolve_codex_rollout_file(home, item.source)
+        ok && file == item.file
+    })
+    for same in matches {
+        if !same { return false }
+    }
+    true
+}
+
+/// Index the old splits only on a snapshot miss. A DB/history change does not
+/// require rescanning rollouts whose resolved path, mtime and size still match.
+priv struct PriorSplit {
+    mtime_ns: i64
+    size: u64
+    split: Option<CodexTokenSplit>
+}
+
+priv fn load_rollout(
+    home: str,
+    th: CodexThreadRec,
+    prior: Map<str, PriorSplit>,
+) -> (bool, Option<CachedRollout>) needs { std.sys.Fs } {
+    if th.tokens_used == 0 || th.rollout_path.is_empty() { return (true, .None) }
+    let source = th.rollout_path
+    let (ok, file) = resolve_codex_rollout_file(home, source)
+    if !ok { return (false, .None) }
+    let split: Option<CodexTokenSplit> = .None
+    if file is .Some(fe) {
+        if prior.get_view_str(fe.path) is .Some(old)
+            && old.mtime_ns == fe.mtime_ns && old.size == fe.size {
+            split = old.split
+        } else {
+            let (read_ok, scanned) = scan_codex_rollout_split(fe.path)
+            if !read_ok { return (false, .None) }
+            split = scanned
+        }
+    }
+    (true, .Some(CachedRollout { source: source.clone(), file, split }))
+}
+
+priv fn refresh_codex_snapshot(
     home: str,
     tz: time.TimeZone,
     pricing: PricingCatalog,
     start_cutoff_day: i64,
     mut cache: CacheIndex,
-) -> Vec<SessionData> needs { std.sys.Fs, std.tasks.Tasks } {
+) -> Option<Vec<SessionData>> needs { std.sys.Fs, std.tasks.Tasks } {
     let traces = std.path.join(home, "traces")
-    let db_watch: [str; 4] = [
+    let watch: [str; 7] = [
         "${home}/.codex/state_5.sqlite",
         "${home}/.codex/state_5.sqlite-wal",
         "${traces}/codex/state_5.sqlite",
         "${traces}/codex/state_5.sqlite-wal",
-    ]
-    let partial_threads = refresh_snapshot(
-        stat_file_keys(db_watch), mut cache.codex_db_deps, mut cache.codex_threads, mut cache.dirty,
-    ) { _ =>
-        let (db_ok, tmap) = read_codex_sqlite_threads(home)
-        (db_ok, tmap.values())
-    }
-    let uncached = partial_threads.unwrap_or([])
-    let threads = if uncached.is_empty() { cache.codex_threads.view_of() } else { uncached.view_of() }
-
-    let hist_watch: [str; 3] = [
         "${home}/.codex/history.jsonl",
         "${traces}/codex/history.jsonl",
         "${traces}/codex/history.jsonl.zst",
     ]
-    let (hist_stat_ok, cur_hist_deps) = stat_file_keys(hist_watch)
-    let prompts_by_session: Map<str, Vec<i64>> = Map.new()
-    if hist_stat_ok
-        && file_keys_match(cur_hist_deps.view_of(), cache.codex_hist_deps.view_of())
-        && (!cur_hist_deps.is_empty() || cache.codex_prompts.is_empty()) {
-        for i in 0..cache.codex_prompts.len() {
-            let item = cache.codex_prompts[i].clone()
-            prompts_by_session.insert(item.session_id, item.times)
-        }
-    } else {
-        let (hist_ok, pmap) = read_codex_history_prompts(home)
-        prompts_by_session = move pmap
-        if hist_stat_ok && hist_ok {
-            let plist: Vec<CachedPromptList> = Vec.with_capacity(prompts_by_session.len())
-            let pk = prompts_by_session.keys_view()
-            let pv = prompts_by_session.values_view()
-            for i in 0..pk.len {
-                plist.push(CachedPromptList { session_id: pk[i].clone(), times: pv[i].clone() })
-            }
-            cache.codex_hist_deps = cur_hist_deps
-            cache.codex_prompts = plist
-            cache.dirty = true
-        } else if !cache.codex_hist_deps.is_empty() || !cache.codex_prompts.is_empty() {
-            cache.codex_hist_deps = []
-            cache.codex_prompts = []
-            cache.dirty = true
-        }
+    let (stat_ok, deps) = stat_file_keys(watch)
+    if stat_ok && cache.codex_cutoff is .Some(day) && day == start_cutoff_day
+        && file_keys_match(deps.view_of(), cache.codex_deps.view_of())
+        && codex_rollouts_match(home, cache.codex_rollouts.view_of()) {
+        return .None
     }
 
-    // Resolve rollout token splits for active threads with tokens_used > 0.
-    let splits_by_id: Map<str, CodexTokenSplit> = Map.with_capacity(threads.len)
-    let rollout_misses: Vec<(str, CachedFileKey, u64)> = []
-    let rollouts: Vec<Option<CachedFileKey>> = std.tasks.par_map_dynamic(
-        threads,
-        32u64,
+    let old_rollouts = std.mem.replace(mut cache.codex_rollouts, [])
+    let prior: Map<str, PriorSplit> = Map.with_capacity(old_rollouts.len())
+    for item in move old_rollouts {
+        if move item.file is .Some(fe) {
+            prior.insert(fe.path, PriorSplit { mtime_ns: fe.mtime_ns, size: fe.size, split: item.split })
+        }
+    }
+    let (db_ok, threads) = read_codex_sqlite_threads(home)
+    let (hist_ok, prompts) = read_codex_history_prompts(home)
+    let results: Vec<(bool, Option<CachedRollout>, Option<SessionData>)> = std.tasks.par_map_dynamic(
+        threads.values_view(),
+        4u64,
         { th =>
-            if th.tokens_used == 0 { return .None }
+            let times = prompts.get_view_str(th.id)
             let end_ms = if th.updated_ms > th.created_ms { th.updated_ms } else { th.created_ms }
-            let end_day = ms_to_local_day_num(tz, end_ms)
-            if end_day < start_cutoff_day && !prompts_by_session.contains_str(th.id) { return .None }
-            resolve_codex_rollout_file(home, th.rollout_path)
+            if times is .None && ms_to_local_day_num(tz, end_ms) < start_cutoff_day {
+                return (true, .None, .None)
+            }
+            let (ok, rollout) = load_rollout(home, th, prior)
+            let split: Option<CodexTokenSplit> = match rollout { .Some(r) => r.split, .None => .None }
+            let session = build_codex_session(th, times, split, tz, pricing)
+            (ok, move rollout, .Some(move session))
         },
     )
-    for i in 0..rollouts.len() {
-        let .Some(fe) = rollouts[i].take() else { continue }
-        let th = threads[i]
-        if cache.rollout_splits.get_view_str(fe.path) is .Some(c)
-            && c.mtime_ns == fe.mtime_ns && c.size == fe.size {
-            splits_by_id.insert(th.id.clone(), c.split)
-        } else {
-            rollout_misses.push((th.id.clone(), fe, th.tokens_used))
-        }
+    let complete = stat_ok && db_ok && hist_ok
+    let sessions: Vec<SessionData> = Vec.with_capacity(results.len())
+    let rollouts: Vec<CachedRollout> = Vec.with_capacity(results.len())
+    for result in move results {
+        let (ok, rollout, session) = move result
+        if !ok { complete = false }
+        if move rollout is .Some(r) { rollouts.push(r) }
+        if move session is .Some(s) { sessions.push(s) }
     }
 
-    if !rollout_misses.is_empty() {
-        let scanned: Vec<(bool, Option<CodexTokenSplit>)> = std.tasks.par_map_dynamic(
-            rollout_misses.view_of(),
-            4u64,
-            { item => scan_codex_rollout_split(item.1.path) },
-        )
-        let i: u64 = 0
-        for item in move rollout_misses {
-            let (tid, fe, expected) = move item
-            let (ok, sp_opt) = scanned[i]
-            i += 1
-            if !ok {
-                if cache.rollout_splits.remove(fe.path) is .Some(_) {
-                    cache.dirty = true
-                }
-                continue
-            }
-            let final_sp = match sp_opt {
-                .Some(sp) => CodexTokenSplit {
-                    total_tokens: if expected > sp.total_tokens { expected } else { sp.total_tokens },
-                    uncached: sp.uncached,
-                    cached: sp.cached,
-                    cache_write: sp.cache_write,
-                    output: sp.output,
-                }
-                .None => CodexTokenSplit {
-                    total_tokens: expected,
-                    uncached: -1,
-                    cached: 0,
-                    cache_write: 0,
-                    output: 0,
-                }
-            }
-            splits_by_id.insert(tid, final_sp)
-            cache.rollout_splits.insert(fe.path, CachedRolloutSplit {
-                mtime_ns: fe.mtime_ns,
-                size: fe.size,
-                split: final_sp,
-            })
-            cache.dirty = true
-        }
+    // Partial results may contribute good individual splits, never a snapshot hit.
+    cache.codex_rollouts = move rollouts
+    cache.dirty = true
+    if !complete {
+        cache.codex_cutoff = .None
+        cache.codex_deps = []
+        cache.codex_sessions = []
+        return .Some(move sessions)
     }
-
-    build_codex_sessions(threads, prompts_by_session, splits_by_id, tz, pricing, start_cutoff_day)
+    cache.codex_cutoff = .Some(start_cutoff_day)
+    cache.codex_deps = move deps
+    cache.codex_sessions = move sessions
+    .None
 }
 
 priv fn refresh_opencode_snapshot(
@@ -408,7 +357,7 @@ pub fn load_all_sessions(
         } else {
             load_cache_index(cpath, loaded_tz.sig, pricing_sig)
         }
-        let codex = load_codex_cached(home, tz, pricing, start_cutoff_day, mut cache)
+        let partial_codex = refresh_codex_snapshot(home, tz, pricing, start_cutoff_day, mut cache)
 
         let partial_pi = refresh_snapshot(
             std.tasks.Task.join_ok(move pi_walk), mut cache.pi_deps, mut cache.pi_sessions, mut cache.dirty,
@@ -418,14 +367,17 @@ pub fn load_all_sessions(
         ) { files => parse_pi_files("omp", files, tz, pricing) }
         let (_, agy_files) = std.tasks.Task.join_ok(move agy_walk)
         let agy = load_antigravity_cached(agy_files.view_of(), tz, pricing, mut cache)
-        let (_, claude_files) = std.tasks.Task.join_ok(move claude_walk)
-        let claude = load_claude_cached(claude_files.view_of(), tz, pricing, mut cache)
+        let partial_claude = refresh_snapshot(
+            std.tasks.Task.join_ok(move claude_walk), mut cache.claude_deps, mut cache.claude_sessions, mut cache.dirty,
+        ) { files => parse_claude_files(files, tz, pricing) }
         let partial_oc = refresh_opencode_snapshot(home, tz, pricing, start_cutoff_day, mut cache)
 
         if !no_cache {
             save_cache_index(cpath, cache)
         }
         let pi = partial_pi.unwrap_or(move cache.pi_sessions)
+        let codex = partial_codex.unwrap_or(move cache.codex_sessions)
+        let claude = partial_claude.unwrap_or(move cache.claude_sessions)
         let omp = partial_omp.unwrap_or(move cache.omp_sessions)
         let opencode = partial_oc.unwrap_or(move cache.opencode_sessions)
         (move pi, move omp, move codex, move agy, move claude, move opencode)

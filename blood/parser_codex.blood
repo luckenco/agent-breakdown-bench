@@ -1,6 +1,5 @@
 namespace agent_breakdown_blood_tui
 
-@derive(bind.Pack)
 pub struct CodexThreadRec {
     pub id: str
     pub created_ms: i64
@@ -13,7 +12,7 @@ pub struct CodexThreadRec {
 @derive(Copy, bind.Pack)
 pub struct CodexTokenSplit {
     pub total_tokens: u64
-    pub uncached: i64   // -1 means rollout scanned but no token_count found
+    pub uncached: i64
     pub cached: u64
     pub cache_write: u64
     pub output: u64
@@ -192,15 +191,13 @@ pub fn read_codex_history_prompts(home: str) -> (bool, Map<str, Vec<i64>>) needs
 }
 
 /// Return the winning candidate's actual stat, falling through only on genuine absence.
-pub fn resolve_codex_rollout_file(home: str, rollout_path: str) -> Option<CachedFileKey> needs { std.sys.Fs } {
-    if rollout_path.is_empty() { return .None }
+pub fn resolve_codex_rollout_file(home: str, rollout_path: str) -> (bool, Option<CachedFileKey>) needs { std.sys.Fs } {
     let (ok, plain) = stat_file_key(rollout_path)
-    if !ok || plain is .Some(_) { return plain }
+    if !ok || plain is .Some(_) { return (ok, move plain) }
     let (zst_ok, zst) = stat_file_key("${rollout_path}.zst")
-    if !zst_ok || zst is .Some(_) { return zst }
+    if !zst_ok || zst is .Some(_) { return (zst_ok, move zst) }
     let base = path_basename(rollout_path)
-    let (_, archived) = stat_file_key("${home}/traces/codex/sessions/${base}.zst")
-    archived
+    stat_file_key("${home}/traces/codex/sessions/${base}.zst")
 }
 
 priv fn may_have_token_usage(line: [u8]) -> bool {
@@ -298,7 +295,7 @@ pub fn estimate_codex_thread_cost(
     split: Option<CodexTokenSplit>,
 ) -> f64 {
     if thread.tokens_used == 0 { return 0.0 }
-    if split is .Some(sp) && sp.uncached >= 0 {
+    if split is .Some(sp) {
         return estimate_api_cost(
             pricing,
             thread.model_key,
@@ -316,56 +313,41 @@ pub fn estimate_codex_thread_cost(
     estimate_api_cost(pricing, thread.model_key, t * 0.06, t * 0.937, 0.0, t * 0.003, false)
 }
 
-pub fn build_codex_sessions(
-    threads: [CodexThreadRec],
-    prompts_by_session: Map<str, Vec<i64>>,
-    splits_by_id: Map<str, CodexTokenSplit>,
+pub fn build_codex_session(
+    th: CodexThreadRec,
+    times: Option<view Vec<i64>>,
+    split: Option<CodexTokenSplit>,
     tz: time.TimeZone,
     pricing: PricingCatalog,
-    start_cutoff_day: i64,
-) -> Vec<SessionData> {
-    let sessions: Vec<SessionData> = []
-    for i in 0..threads.len {
-        let th = threads[i]
-        let end_ms = if th.updated_ms > th.created_ms { th.updated_ms } else { th.created_ms }
-        let end_day = ms_to_local_day_num(tz, end_ms)
-        let has_prompts = prompts_by_session.contains_str(th.id)
-        if end_day < start_cutoff_day && !has_prompts { continue }
-
-        let start_day = ms_to_local_day_num(tz, th.created_ms)
-        let split_opt = splits_by_id.lookup_str(th.id)
-        let thread_cost = estimate_codex_thread_cost(pricing, th, split_opt)
-        let models_used: Vec<str> = [th.model_key.clone()]
-        let days: Vec<DayActivity> = []
-
-        if prompts_by_session.get_view_str(th.id) is .Some(ptimes) && !ptimes.is_empty() {
-            let per_day: Map<i64, u64> = Map.new()
-            for j in 0..ptimes.len() {
-                let dnum = ms_to_local_day_num(tz, ptimes[j])
-                let idx = per_day.ensure(dnum, 0)
-                let vals = per_day.values_view_mut()
-                vals[idx] = sat_add_u64(vals[idx], 1)
-            }
-            let total_prompts = ptimes.len().to_f64()
-            let dk = per_day.keys_view()
-            let dv = per_day.values_view()
-            for j in 0..dk.len {
-                let count = dv[j]
-                let frac = count.to_f64() / total_prompts
-                let tok = std.f64.round(th.tokens_used.to_f64() * frac).to_u64()
-                session_add_activity(mut days, dk[j], th.model_key, sat_add_u64(count, count), tok, thread_cost * frac)
-            }
-        } else {
-            let msg_count: u64 = if th.tokens_used > 0 { 2 } else { 0 }
-            session_add_activity(mut days, start_day, th.model_key, msg_count, th.tokens_used, thread_cost)
+) -> SessionData {
+    let start_day = ms_to_local_day_num(tz, th.created_ms)
+    let thread_cost = estimate_codex_thread_cost(pricing, th, split)
+    let days: Vec<DayActivity> = []
+    if times is .Some(ptimes) && !ptimes.is_empty() {
+        let per_day: Map<i64, u64> = Map.new()
+        for j in 0..ptimes.len() {
+            let dnum = ms_to_local_day_num(tz, ptimes[j])
+            let idx = per_day.ensure(dnum, 0)
+            let vals = per_day.values_view_mut()
+            vals[idx] = sat_add_u64(vals[idx], 1)
         }
-
-        sessions.push(SessionData {
-            harness: "codex",
-            start_day_num: start_day,
-            models_used: move models_used,
-            days: move days,
-        })
+        let total_prompts = ptimes.len().to_f64()
+        let dk = per_day.keys_view()
+        let dv = per_day.values_view()
+        for j in 0..dk.len {
+            let count = dv[j]
+            let frac = count.to_f64() / total_prompts
+            let tok = std.f64.round(th.tokens_used.to_f64() * frac).to_u64()
+            session_add_activity(mut days, dk[j], th.model_key, sat_add_u64(count, count), tok, thread_cost * frac)
+        }
+    } else {
+        let msg_count: u64 = if th.tokens_used > 0 { 2 } else { 0 }
+        session_add_activity(mut days, start_day, th.model_key, msg_count, th.tokens_used, thread_cost)
     }
-    sessions
+    SessionData {
+        harness: "codex",
+        start_day_num: start_day,
+        models_used: [th.model_key.clone()],
+        days: move days,
+    }
 }

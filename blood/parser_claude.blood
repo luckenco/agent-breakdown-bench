@@ -1,6 +1,5 @@
 namespace agent_breakdown_blood_tui
 
-@derive(bind.Pack)
 pub struct ClaudeAssistantRec {
     pub msg_id: str
     pub day_num: i64
@@ -9,14 +8,12 @@ pub struct ClaudeAssistantRec {
     pub cost: f64
 }
 
-@derive(bind.Pack)
 pub struct ClaudeUserRec {
     pub u_key: str
     pub day_num: i64
 }
 
 /// Per-file parsed Claude session with dedup keys preserved so cross-file dedup matches JS 100%.
-@derive(bind.Pack)
 pub struct ClaudeParsedFile {
     pub valid: bool = false
     pub start_day_num: i64 = 0
@@ -255,35 +252,32 @@ pub fn parse_claude_bytes(
 }
 
 /// Merge per-file parsed Claude records with cross-file dedup on `seen_assistant_ids` and `seen_user_keys`.
-pub fn merge_claude_parsed_files(files: [view ClaudeParsedFile]) -> Vec<SessionData> {
+pub fn merge_claude_parsed_files(move files: Vec<ClaudeParsedFile>) -> Vec<SessionData> {
     let seen_assistant_ids: Set<str> = Set.new()
     let seen_user_keys: Set<str> = Set.new()
-    let sessions: Vec<SessionData> = []
+    let sessions: Vec<SessionData> = Vec.with_capacity(files.len())
 
-    for i in 0..files.len {
-        if !files[i].valid { continue }
+    for file in move files {
+        if !file.valid { continue }
         let models_used: Vec<str> = []
         let days: Vec<DayActivity> = []
-        let fb_model = files[i].fallback_model
 
-        for j in 0..files[i].assistants.len() {
-            let rec = files[i].assistants[j]
-            if !seen_assistant_ids.insert(rec.msg_id.clone()) { continue }
+        for rec in move file.assistants {
+            if !seen_assistant_ids.insert(rec.msg_id) { continue }
             session_add_model_used(mut models_used, rec.model_key)
             session_add_activity(mut days, rec.day_num, rec.model_key, 1, rec.tokens, rec.cost)
         }
 
-        for j in 0..files[i].users.len() {
-            let urec = files[i].users[j]
-            if !seen_user_keys.insert(urec.u_key.clone()) { continue }
-            session_add_model_used(mut models_used, fb_model)
-            session_add_activity(mut days, urec.day_num, fb_model, 1, 0, 0.0)
+        for urec in move file.users {
+            if !seen_user_keys.insert(urec.u_key) { continue }
+            session_add_model_used(mut models_used, file.fallback_model)
+            session_add_activity(mut days, urec.day_num, file.fallback_model, 1, 0, 0.0)
         }
 
         if days.is_empty() { continue }
         sessions.push(SessionData {
             harness: "claude",
-            start_day_num: files[i].start_day_num,
+            start_day_num: file.start_day_num,
             models_used: move models_used,
             days: move days,
         })

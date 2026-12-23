@@ -1,7 +1,7 @@
 namespace agent_breakdown_blood_tui
 
 // Pack is positional: bump this version for any change to the index or nested records.
-pub const CACHE_VERSION: u8 = 6
+pub const CACHE_VERSION: u8 = 7
 priv const CACHE_MAGIC: str = "ABBT"
 priv const CACHE_MAX_BYTES: u64 = 134_217_728
 
@@ -20,24 +20,13 @@ pub struct CachedSessionFile {
     pub session: SessionData
 }
 
+/// Re-resolve the DB path on every hit: a live file can appear ahead of an archive,
+/// and a thread that had no rollout at all can acquire one.
 @derive(bind.Pack)
-pub struct CachedClaudeFile {
-    pub mtime_ns: i64
-    pub size: u64
-    pub parsed: ClaudeParsedFile
-}
-
-@derive(bind.Pack)
-pub struct CachedRolloutSplit {
-    pub mtime_ns: i64
-    pub size: u64
-    pub split: CodexTokenSplit
-}
-
-@derive(bind.Pack)
-pub struct CachedPromptList {
-    pub session_id: str
-    pub times: Vec<i64>
+pub struct CachedRollout {
+    pub source: str
+    pub file: Option<CachedFileKey>
+    pub split: Option<CodexTokenSplit>
 }
 
 @derive(bind.Pack)
@@ -45,12 +34,12 @@ pub struct CacheIndex {
     pub tz_sig: str
     pub pricing_sig: str
     pub session_files: Map<str, CachedSessionFile>
-    pub claude_files: Map<str, CachedClaudeFile>
-    pub rollout_splits: Map<str, CachedRolloutSplit>
-    pub codex_db_deps: Vec<CachedFileKey>
-    pub codex_threads: Vec<CodexThreadRec>
-    pub codex_hist_deps: Vec<CachedFileKey>
-    pub codex_prompts: Vec<CachedPromptList>
+    pub claude_deps: Vec<CachedFileKey>
+    pub claude_sessions: Vec<SessionData>
+    pub codex_deps: Vec<CachedFileKey>
+    pub codex_cutoff: Option<i64>
+    pub codex_rollouts: Vec<CachedRollout>
+    pub codex_sessions: Vec<SessionData>
     pub opencode_deps: Vec<CachedFileKey>
     pub opencode_sessions: Vec<SessionData>
     pub pi_deps: Vec<CachedFileKey>
@@ -65,12 +54,12 @@ pub fn empty_cache_index(tz_sig: str, pricing_sig: str) -> CacheIndex {
         tz_sig: tz_sig.clone(),
         pricing_sig: pricing_sig.clone(),
         session_files: Map.new(),
-        claude_files: Map.new(),
-        rollout_splits: Map.new(),
-        codex_db_deps: [],
-        codex_threads: [],
-        codex_hist_deps: [],
-        codex_prompts: [],
+        claude_deps: [],
+        claude_sessions: [],
+        codex_deps: [],
+        codex_cutoff: .None,
+        codex_rollouts: [],
+        codex_sessions: [],
         opencode_deps: [],
         opencode_sessions: [],
         pi_deps: [],
