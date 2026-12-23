@@ -1,0 +1,1124 @@
+namespace agent_breakdown_blood_tui
+
+/// Modal overlay active in the interactive TUI.
+@derive(Copy, Eq, Show)
+pub enum TuiModal {
+    None
+    Help
+    DayInspector { day_num: i64 }
+    ModelDetail { row_idx: u64 }
+}
+
+/// Interactive UI messages routed by `pkg/tui` buttons, clicks, and keybindings.
+@derive(Copy, Eq, Show)
+pub enum TuiMsg {
+    SetRange { idx: u64 }
+    PrevRange
+    NextRange
+    SetMetric { idx: u64 }
+    NextMetric
+    PrevMetric
+    ToggleGroup
+    CycleFilter
+    ResetFilter
+    SelectRow { idx: u64 }
+    ActivateRow { idx: u64 }
+    DrillBack
+    SelectDay { day_num: i64 }
+    StepDay { delta: i64 }
+    OpenDayInspector
+    OpenModelDetail { row_idx: u64 }
+    OpenHelp
+    CloseModal
+    Refresh
+    Quit
+}
+
+/// Screen rectangle of a rendered chart card for coordinate-aware mouse hit testing.
+@derive(Copy, Eq, Show)
+pub struct ChartRect {
+    pub x: u16 = 0
+    pub y: u16 = 0
+    pub w: u16 = 0
+    pub h: u16 = 0
+}
+
+pub fn ChartRect.contains(r: ChartRect, col: u32, row: u32) -> bool {
+    if r.w == 0 || r.h == 0 { return false }
+    let x0 = r.x.to_u32()
+    let y0 = r.y.to_u32()
+    col >= x0 && col < x0 + r.w.to_u32() && row >= y0 && row < y0 + r.h.to_u32()
+}
+
+/// Saved navigation context for Esc drill-back history.
+pub struct DrillFrame {
+    pub harness_filter: str
+    pub group_mode: GroupMode
+}
+
+/// Retained state for the native Blood `pkg/tui` interactive dashboard.
+pub struct TuiAppState {
+    pub sessions: Vec<SessionData>
+    pub today_day_num: i64
+    pub range_idx: u64 = 1
+    pub mode_idx: u64 = 0
+    pub harness_filter: str = "all"
+    pub group_mode: GroupMode = .Harness
+    pub drill_stack: Vec<DrillFrame> = []
+    pub ranges: AllRanges
+    pub table: tui.kit.TableState = tui.kit.TableState.new()
+    pub table_view_rows: u64 = 8
+    pub selected_day_num: i64 = 0
+    pub modal: TuiModal = .None
+    pub modal_detail_key: str = ""
+    pub charts_visible: bool = false
+    pub charts_compact: bool = false
+    pub spark_bar_rows: u16 = 0
+    pub hm_rect: ChartRect = ChartRect {}
+    pub sp_rect: ChartRect = ChartRect {}
+    pub sessions_dir: Option<str> = .None
+    pub no_cache: bool = false
+    pub status_msg: str = ""
+}
+
+pub const TUI_BG_ROOT: Rgb = Rgb { r: 13u8, g: 17u8, b: 23u8 }
+pub const TUI_BG_CARD: Rgb = Rgb { r: 20u8, g: 24u8, b: 32u8 }
+pub const TUI_BG_ROW_SEL: Rgb = Rgb { r: 33u8, g: 42u8, b: 56u8 }
+pub const TUI_BG_PILL_ACTIVE: Rgb = Rgb { r: 38u8, g: 52u8, b: 74u8 }
+pub const TUI_BORDER_DIM: Rgb = Rgb { r: 46u8, g: 54u8, b: 68u8 }
+pub const TUI_BORDER_FOCUS: Rgb = Rgb { r: 88u8, g: 166u8, b: 255u8 }
+pub const TUI_TEXT_PRIMARY: Rgb = Rgb { r: 230u8, g: 237u8, b: 243u8 }
+pub const TUI_TEXT_SECONDARY: Rgb = Rgb { r: 139u8, g: 148u8, b: 158u8 }
+pub const TUI_TEXT_MUTED: Rgb = Rgb { r: 86u8, g: 95u8, b: 109u8 }
+
+pub fn tui_rgb(c: Rgb) -> tui.Color {
+    tui.Color.rgb(c.r, c.g, c.b)
+}
+
+pub fn metric_accent_rgb(m: Metric) -> Rgb {
+    match m {
+        .Tokens => Rgb { r: 56u8, g: 189u8, b: 248u8 }
+        .Sessions => Rgb { r: 64u8, g: 196u8, b: 99u8 }
+        .Messages => Rgb { r: 163u8, g: 113u8, b: 247u8 }
+        .Cost => Rgb { r: 255u8, g: 159u8, b: 10u8 }
+    }
+}
+
+/// Pick a sensible default `selected_day_num` in the active range: latest active day, else today.
+pub fn default_selected_day_num(range: RangeData) -> i64 {
+    let n = range.days.len()
+    if n == 0 { return range.start_day_num }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let d = range.days[i]
+        if d.tokens > 0 || d.messages > 0 || d.sessions > 0 || d.total_cost > 0.0 {
+            return d.day_num
+        }
+    }
+    range.days[n - 1].day_num
+}
+
+/// Clamp `day_num` into `[range.start_day_num, range.start_day_num + range.num_days - 1]`.
+pub fn clamp_day_num(range: RangeData, day_num: i64) -> i64 {
+    let lo = range.start_day_num
+    let hi = range.start_day_num + range.num_days - 1
+    if day_num < lo { lo } else if day_num > hi { hi } else { day_num }
+}
+
+/// Index into `range.days` for `day_num` (clamped).
+pub fn day_idx_for_num(range: RangeData, day_num: i64) -> u64 {
+    let clamped = clamp_day_num(range, day_num)
+    let off = clamped - range.start_day_num
+    if off < 0 { 0u64 } else { off.to_u64() }
+}
+
+pub fn make_tui_state(
+    move sessions: Vec<SessionData>,
+    today_day_num: i64,
+    range_idx: u64,
+    mode_idx: u64,
+    harness_filter: str,
+    group_mode: GroupMode,
+    sessions_dir: Option<str>,
+    no_cache: bool,
+) -> TuiAppState {
+    let ri = if range_idx < 4 { range_idx } else { 1 }
+    let mi = if mode_idx < 4 { mode_idx } else { 0 }
+    let ranges = build_all_ranges(sessions.view_of(), today_day_num, harness_filter, group_mode)
+    let sel_day = default_selected_day_num(ranges.get(ri))
+    TuiAppState {
+        sessions: move sessions,
+        today_day_num,
+        range_idx: ri,
+        mode_idx: mi,
+        harness_filter: harness_filter.clone(),
+        group_mode,
+        ranges,
+        table: tui.kit.TableState.new(),
+        selected_day_num: sel_day,
+        modal: .None,
+        sessions_dir: sessions_dir.clone(),
+        no_cache,
+        status_msg: "",
+    }
+}
+
+pub fn tui_state_rebuild_ranges(mut s: TuiAppState) {
+    s.ranges = build_all_ranges(s.sessions.view_of(), s.today_day_num, s.harness_filter, s.group_mode)
+    let range = s.ranges.get(s.range_idx)
+    s.selected_day_num = clamp_day_num(range, s.selected_day_num)
+    let gm = graph_metric_for_range(range, metric_from_idx(s.mode_idx))
+    let (rows, _) = group_entries_for_kind(range, gm.kind)
+    s.table.clamp(rows.len(), s.table_view_rows)
+}
+
+/// Replace backing session data (e.g. after `r` refresh) while preserving the user's selected
+/// calendar day (`selected_day_num`) across midnight rollovers and matching `ModelDetail` by
+/// stable group key (closing cleanly if that key is no longer present or rows became empty).
+pub fn tui_state_apply_dataset(mut s: TuiAppState, move ds: LoadedDataset) {
+    let prev_day = s.selected_day_num
+    let prev_modal = s.modal
+    let prev_detail_key = s.modal_detail_key.clone()
+    s.sessions = move ds.sessions
+    s.today_day_num = ds.today_day_num
+    s.ranges = build_all_ranges(s.sessions.view_of(), s.today_day_num, s.harness_filter, s.group_mode)
+    let range = s.ranges.get(s.range_idx)
+    s.selected_day_num = clamp_day_num(range, prev_day)
+    let gm = graph_metric_for_range(range, metric_from_idx(s.mode_idx))
+    let (rows, _) = group_entries_for_kind(range, gm.kind)
+    match prev_modal {
+        .DayInspector { day_num } => {
+            s.modal = .DayInspector { day_num: clamp_day_num(range, day_num) }
+        }
+        .ModelDetail { row_idx } => {
+            if rows.is_empty() {
+                s.modal = .None
+                s.modal_detail_key = ""
+            } else if !prev_detail_key.is_empty() {
+                let found: Option<u64> = .None
+                for i in 0..rows.len() {
+                    if rows[i].key == prev_detail_key {
+                        found = .Some(i)
+                        break
+                    }
+                }
+                match found {
+                    .Some(new_idx) => {
+                        s.modal = .ModelDetail { row_idx: new_idx }
+                    }
+                    .None => {
+                        s.modal = .None
+                        s.modal_detail_key = ""
+                    }
+                }
+            } else {
+                let max_i = rows.len() - 1
+                let clamped = if row_idx > max_i { max_i } else { row_idx }
+                s.modal = .ModelDetail { row_idx: clamped }
+                s.modal_detail_key = rows[clamped].key.clone()
+            }
+        }
+        _ => {}
+    }
+    s.table.clamp(rows.len(), s.table_view_rows)
+    s.status_msg = "Refreshed"
+}
+
+pub fn tui_state_row_count(s: TuiAppState) -> u64 {
+    let range = s.ranges.get(s.range_idx)
+    let gm = graph_metric_for_range(range, metric_from_idx(s.mode_idx))
+    let (rows, _) = group_entries_for_kind(range, gm.kind)
+    rows.len()
+}
+
+pub fn tui_state_update(mut s: TuiAppState, move msg: TuiMsg) -> tui.Action {
+    // Modal isolation: while any modal is open, ignore background click/navigation messages.
+    if !(s.modal is .None) {
+        return match msg {
+            .Quit => .Quit
+            .CloseModal | .DrillBack => {
+                s.modal = .None
+                s.modal_detail_key = ""
+                .Redraw
+            }
+            .OpenHelp => {
+                if s.modal is .Help {
+                    s.modal = .None
+                    .Redraw
+                } else {
+                    .None
+                }
+            }
+            .SelectDay { day_num } => {
+                if s.modal is .DayInspector { .. } {
+                    let range = s.ranges.get(s.range_idx)
+                    let clamped = clamp_day_num(range, day_num)
+                    s.selected_day_num = clamped
+                    s.modal = .DayInspector { day_num: clamped }
+                    s.status_msg = ""
+                    .Redraw
+                } else {
+                    .None
+                }
+            }
+            .StepDay { delta } => {
+                if s.modal is .DayInspector { .. } {
+                    let range = s.ranges.get(s.range_idx)
+                    let clamped = clamp_day_num(range, s.selected_day_num + delta)
+                    s.selected_day_num = clamped
+                    s.modal = .DayInspector { day_num: clamped }
+                    s.status_msg = ""
+                    .Redraw
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+    }
+
+    match msg {
+        .SetRange { idx } => {
+            if idx < 4 && s.range_idx != idx {
+                s.range_idx = idx
+                let range = s.ranges.get(s.range_idx)
+                s.selected_day_num = clamp_day_num(range, s.selected_day_num)
+                s.table.clamp(tui_state_row_count(s), s.table_view_rows)
+                s.status_msg = ""
+                .Redraw
+            } else {
+                .None
+            }
+        }
+        .PrevRange => {
+            s.range_idx = (s.range_idx + 3) % 4
+            let range = s.ranges.get(s.range_idx)
+            s.selected_day_num = clamp_day_num(range, s.selected_day_num)
+            s.table.clamp(tui_state_row_count(s), s.table_view_rows)
+            s.status_msg = ""
+            .Redraw
+        }
+        .NextRange => {
+            s.range_idx = (s.range_idx + 1) % 4
+            let range = s.ranges.get(s.range_idx)
+            s.selected_day_num = clamp_day_num(range, s.selected_day_num)
+            s.table.clamp(tui_state_row_count(s), s.table_view_rows)
+            s.status_msg = ""
+            .Redraw
+        }
+        .SetMetric { idx } => {
+            if idx < 4 && s.mode_idx != idx {
+                s.mode_idx = idx
+                s.table.clamp(tui_state_row_count(s), s.table_view_rows)
+                s.status_msg = ""
+                .Redraw
+            } else {
+                .None
+            }
+        }
+        .NextMetric => {
+            s.mode_idx = (s.mode_idx + 1) % 4
+            s.table.clamp(tui_state_row_count(s), s.table_view_rows)
+            s.status_msg = ""
+            .Redraw
+        }
+        .PrevMetric => {
+            s.mode_idx = (s.mode_idx + 3) % 4
+            s.table.clamp(tui_state_row_count(s), s.table_view_rows)
+            s.status_msg = ""
+            .Redraw
+        }
+        .ToggleGroup => {
+            s.group_mode = if s.group_mode is .Harness { .Model } else { .Harness }
+            s.table = tui.kit.TableState.new()
+            tui_state_rebuild_ranges(mut s)
+            s.status_msg = ""
+            .Redraw
+        }
+        .CycleFilter => {
+            let cur_idx: u64 = 0
+            for i in 0..7u64 {
+                if FILTER_MODES[i] == s.harness_filter {
+                    cur_idx = i
+                    break
+                }
+            }
+            s.drill_stack.clear()
+            s.harness_filter = FILTER_MODES[(cur_idx + 1) % 7].clone()
+            if s.harness_filter != "all" && s.group_mode is .Harness {
+                s.group_mode = .Model
+            } else if s.harness_filter == "all" {
+                s.group_mode = .Harness
+            }
+            s.table = tui.kit.TableState.new()
+            tui_state_rebuild_ranges(mut s)
+            s.status_msg = ""
+            .Redraw
+        }
+        .ResetFilter => {
+            if s.harness_filter != "all" || !s.drill_stack.is_empty() {
+                s.harness_filter = "all"
+                s.group_mode = .Harness
+                s.drill_stack.clear()
+                s.table = tui.kit.TableState.new()
+                tui_state_rebuild_ranges(mut s)
+                s.status_msg = ""
+                .Redraw
+            } else {
+                .None
+            }
+        }
+        .SelectRow { idx } => {
+            let n = tui_state_row_count(s)
+            if n == 0 { return .None }
+            s.table.select(idx, n, s.table_view_rows)
+            .Redraw
+        }
+        .ActivateRow { idx } => {
+            let range = s.ranges.get(s.range_idx)
+            let gm = graph_metric_for_range(range, metric_from_idx(s.mode_idx))
+            let (rows, _) = group_entries_for_kind(range, gm.kind)
+            if idx >= rows.len() { return .None }
+            s.table.select(idx, rows.len(), s.table_view_rows)
+            if s.group_mode is .Harness {
+                let target_harness = rows[idx].key.clone()
+                // Push parent context when stack is empty or narrowing to a new harness; only
+                // suppress pushing when re-entering an already-drilled harness after toggling `g`.
+                if s.drill_stack.is_empty() || s.harness_filter != target_harness {
+                    s.drill_stack.push(DrillFrame {
+                        harness_filter: s.harness_filter.clone(),
+                        group_mode: s.group_mode,
+                    })
+                }
+                s.harness_filter = target_harness
+                s.group_mode = .Model
+                s.table = tui.kit.TableState.new()
+                tui_state_rebuild_ranges(mut s)
+                s.status_msg = ""
+                .Redraw
+            } else {
+                s.modal = .ModelDetail { row_idx: idx }
+                s.modal_detail_key = rows[idx].key.clone()
+                .Redraw
+            }
+        }
+        .DrillBack => {
+            let dlen = s.drill_stack.len()
+            if dlen > 0 {
+                let prev = s.drill_stack[dlen - 1].clone()
+                s.drill_stack.truncate(dlen - 1)
+                s.harness_filter = prev.harness_filter
+                s.group_mode = prev.group_mode
+                s.table = tui.kit.TableState.new()
+                tui_state_rebuild_ranges(mut s)
+                s.status_msg = ""
+                .Redraw
+            } else {
+                .None
+            }
+        }
+        .SelectDay { day_num } => {
+            let range = s.ranges.get(s.range_idx)
+            s.selected_day_num = clamp_day_num(range, day_num)
+            s.status_msg = ""
+            .Redraw
+        }
+        .StepDay { delta } => {
+            let range = s.ranges.get(s.range_idx)
+            s.selected_day_num = clamp_day_num(range, s.selected_day_num + delta)
+            s.status_msg = ""
+            .Redraw
+        }
+        .OpenDayInspector => {
+            let range = s.ranges.get(s.range_idx)
+            let clamped = clamp_day_num(range, s.selected_day_num)
+            s.selected_day_num = clamped
+            s.modal = .DayInspector { day_num: clamped }
+            s.status_msg = ""
+            .Redraw
+        }
+        .OpenModelDetail { row_idx } => {
+            let range = s.ranges.get(s.range_idx)
+            let gm = graph_metric_for_range(range, metric_from_idx(s.mode_idx))
+            let (rows, _) = group_entries_for_kind(range, gm.kind)
+            if row_idx < rows.len() {
+                s.modal = .ModelDetail { row_idx }
+                s.modal_detail_key = rows[row_idx].key.clone()
+                .Redraw
+            } else {
+                .None
+            }
+        }
+        .OpenHelp => {
+            s.modal = .Help
+            .Redraw
+        }
+        .CloseModal => .None
+        .Refresh => {
+            s.status_msg = "Refreshed"
+            .Redraw
+        }
+        .Quit => .Quit
+    }
+}
+
+/// Pure key/event handler (does not perform disk I/O directly; returns `(action, want_refresh)`).
+pub fn tui_handle_event_pure(mut s: TuiAppState, ev: terminal.Event) -> (tui.Action, bool) {
+    if ev is terminal.Event.Key { code, mods, kind, key: _, us_key: _ } {
+        if kind == terminal.KEY_RELEASE { return (.None, false) }
+        let no_ctrl_alt = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0
+        let plain = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER | terminal.MOD_SHIFT)) == 0
+
+        // Plain `q` always exits cleanly (from top-level or any open modal); Ctrl-C is handled by `tui.run`.
+        if plain && code == 'q' {
+            return (.Quit, false)
+        }
+
+        // Modal active: swallow all background navigation keys!
+        if !(s.modal is .None) {
+            if code == terminal.KEY_ESCAPE || (no_ctrl_alt && code == '?') {
+                s.modal = .None
+                s.modal_detail_key = ""
+                return (.Redraw, false)
+            }
+            if s.modal is .DayInspector { .. } {
+                if plain && (code == terminal.KEY_LEFT || code == 'h' || code == '[') {
+                    return (tui_state_update(mut s, .StepDay { delta: -1 }), false)
+                }
+                if plain && (code == terminal.KEY_RIGHT || code == 'l' || code == ']') {
+                    return (tui_state_update(mut s, .StepDay { delta: 1 }), false)
+                }
+            }
+            return (.None, false)
+        }
+
+        if no_ctrl_alt && code == '?' {
+            return (tui_state_update(mut s, .OpenHelp), false)
+        }
+        if plain && code == terminal.KEY_ESCAPE {
+            return (tui_state_update(mut s, .DrillBack), false)
+        }
+        if plain && code == '1' { return (tui_state_update(mut s, .SetRange { idx: 0 }), false) }
+        if plain && code == '2' { return (tui_state_update(mut s, .SetRange { idx: 1 }), false) }
+        if plain && code == '3' { return (tui_state_update(mut s, .SetRange { idx: 2 }), false) }
+        if plain && code == '4' { return (tui_state_update(mut s, .SetRange { idx: 3 }), false) }
+        if plain && (code == terminal.KEY_LEFT || code == 'h') { return (tui_state_update(mut s, .PrevRange), false) }
+        if plain && (code == terminal.KEY_RIGHT || code == 'l') { return (tui_state_update(mut s, .NextRange), false) }
+        if plain && code == 'm' { return (tui_state_update(mut s, .NextMetric), false) }
+        if plain && code == 'g' { return (tui_state_update(mut s, .ToggleGroup), false) }
+        if plain && code == 'f' { return (tui_state_update(mut s, .CycleFilter), false) }
+        if plain && code == 'a' { return (tui_state_update(mut s, .ResetFilter), false) }
+        if plain && code == '[' { return (tui_state_update(mut s, .StepDay { delta: -1 }), false) }
+        if plain && code == ']' { return (tui_state_update(mut s, .StepDay { delta: 1 }), false) }
+        if plain && code == 'd' { return (tui_state_update(mut s, .OpenDayInspector), false) }
+        if plain && code == 'r' { return (.Redraw, true) }
+        if plain && code == terminal.KEY_ENTER {
+            return (tui_state_update(mut s, .ActivateRow { idx: s.table.selected }), false)
+        }
+        if code == terminal.KEY_TAB && no_ctrl_alt {
+            if (mods & terminal.MOD_SHIFT) != 0 {
+                return (tui_state_update(mut s, .PrevMetric), false)
+            }
+            return (tui_state_update(mut s, .NextMetric), false)
+        }
+        let n = tui_state_row_count(s)
+        if s.table.handle_key(ev, n, s.table_view_rows) {
+            return (.Redraw, false)
+        }
+    } else if ev is terminal.Event.Mouse { kind, button, col, row, sub_y, .. } {
+        if !(s.modal is .None) { return (.None, false) }
+        if kind == terminal.MOUSE_SCROLL_UP {
+            let n = tui_state_row_count(s)
+            if s.table.move_by(-1i64, n, s.table_view_rows) { return (.Redraw, false) }
+        } else if kind == terminal.MOUSE_SCROLL_DOWN {
+            let n = tui_state_row_count(s)
+            if s.table.move_by(1i64, n, s.table_view_rows) { return (.Redraw, false) }
+        } else if kind == terminal.MOUSE_PRESS && button == 0 && s.charts_visible {
+            let range = s.ranges.get(s.range_idx)
+            if s.hm_rect.contains(col, row) {
+                let rel_c = (col - s.hm_rect.x.to_u32()).to_u16()
+                let rel_r = (row - s.hm_rect.y.to_u32()).to_u16()
+                if hit_test_heatmap(range, s.selected_day_num, s.hm_rect.w, s.charts_compact, rel_c, rel_r, sub_y) is .Some(day_num) {
+                    s.selected_day_num = day_num
+                    s.modal = .DayInspector { day_num }
+                    s.status_msg = ""
+                    return (.Redraw, false)
+                }
+            } else if s.sp_rect.contains(col, row) {
+                let rel_c = (col - s.sp_rect.x.to_u32()).to_u16()
+                let rel_r = (row - s.sp_rect.y.to_u32()).to_u16()
+                let requested = metric_from_idx(s.mode_idx)
+                if hit_test_sparkline(range, requested, s.selected_day_num, s.sp_rect.w, s.spark_bar_rows, rel_c, rel_r) is .Some(day_num) {
+                    s.selected_day_num = day_num
+                    s.modal = .DayInspector { day_num }
+                    s.status_msg = ""
+                    return (.Redraw, false)
+                }
+            }
+        }
+    }
+    (.None, false)
+}
+
+priv fn draw_tab_pill(
+    mut v: tui.View<TuiMsg>,
+    key: str,
+    label: str,
+    active: bool,
+    accent: tui.Color,
+    move msg: TuiMsg,
+) {
+    let fg = if active { accent } else { tui_rgb(TUI_TEXT_SECONDARY) }
+    let bg = if active { tui_rgb(TUI_BG_PILL_ACTIVE) } else { tui_rgb(TUI_BG_ROOT) }
+    v.row_keyed(key, width: .Hug, height: .fixed(1), background: bg, padding: .x(1)) { v =>
+        v.on_click(move msg)
+        v.text(label, foreground: fg, bold: active)
+    }
+}
+
+priv fn draw_header_bar(
+    s: TuiAppState,
+    mut v: tui.View<TuiMsg>,
+    requested: Metric,
+    kind: Metric,
+    vw: u16,
+    tiny: bool,
+) {
+    let accent = tui_rgb(metric_accent_rgb(kind))
+    let fg_primary = tui_rgb(TUI_TEXT_PRIMARY)
+    let fg_muted = tui_rgb(TUI_TEXT_SECONDARY)
+    let safe_filter = sanitize_display_text(s.harness_filter)
+    let scope_txt = if safe_filter == "all" { "all" } else { "${safe_filter} ×" }
+    let scope_msg: TuiMsg = if safe_filter == "all" { .CycleFilter } else { .ResetFilter }
+    let m_short: [str; 4] = ["tok", "sess", "msg", "cost"]
+    let r_short: [str; 4] = ["7d", "30d", "90d", "1y"]
+
+    v.row_keyed("header", width: .Fill, height: .fixed(1), gap: if vw < 24 { 0u8 } else { 1u8 }, align: .Center, clip: true) { v =>
+        let title_txt = if vw < 16 { "AB" } else if vw < 28 { "Usage" } else if tiny { "Breakdown" } else { "Agent Breakdown" }
+        v.text(title_txt, foreground: fg_primary, bold: true)
+        if vw >= 24 {
+            v.row_keyed("scope", width: .Hug, height: .fixed(1), background: tui_rgb(TUI_BG_PILL_ACTIVE), padding: .x(1)) { v =>
+                v.on_click(move scope_msg)
+                v.text_untrusted(scope_txt, foreground: accent, bold: true)
+            }
+        }
+        v.spacer(.Fill, .fixed(1))
+
+        if !tiny {
+            // Range tabs (clickable)
+            v.row_keyed("ranges", width: .Hug, height: .fixed(1), gap: 0) { v =>
+                for i in 0..4u64 {
+                    v.indexed(i) { v =>
+                        draw_tab_pill(mut v, "r", r_short[i], i == s.range_idx, tui_rgb(TUI_TEXT_PRIMARY), .SetRange { idx: i })
+                    }
+                }
+            }
+            if vw >= 92 {
+                v.text("│", foreground: tui_rgb(TUI_BORDER_DIM))
+                // Metric tabs (clickable)
+                v.row_keyed("metrics", width: .Hug, height: .fixed(1), gap: 0) { v =>
+                    for i in 0..4u64 {
+                        let m_i = metric_from_idx(i)
+                        let lbl = if i == s.mode_idx && kind != requested {
+                            "${m_short[i]}→${m_short[metric_to_idx(kind)]}"
+                        } else {
+                            m_short[i]
+                        }
+                        v.indexed(i) { v =>
+                            draw_tab_pill(mut v, "m", lbl, i == s.mode_idx, tui_rgb(metric_accent_rgb(m_i)), .SetMetric { idx: i })
+                        }
+                    }
+                }
+            } else {
+                let m_lbl = if kind == requested {
+                    m_short[s.mode_idx]
+                } else {
+                    "${m_short[s.mode_idx]}→${m_short[metric_to_idx(kind)]}"
+                }
+                draw_tab_pill(mut v, "metric_cur", m_lbl, true, accent, .NextMetric)
+            }
+            if vw >= 76 {
+                let g_lbl = "by:${group_label(s.group_mode)}"
+                draw_tab_pill(mut v, "group_btn", g_lbl, true, tui_rgb(TUI_TEXT_SECONDARY), .ToggleGroup)
+            }
+        } else if vw >= 14 {
+            let r_lbl = r_short[s.range_idx]
+            let m_lbl = if kind == requested {
+                m_short[s.mode_idx]
+            } else {
+                "${m_short[s.mode_idx]}→${m_short[metric_to_idx(kind)]}"
+            }
+            v.text(if vw < 22 { r_lbl } else { "${r_lbl} ${m_lbl}" }, foreground: fg_muted)
+        }
+    }
+}
+
+priv fn draw_kpi_card_box(
+    mut v: tui.View<TuiMsg>,
+    key: str,
+    label: str,
+    val_text: str,
+    rate_text: str,
+    active: bool,
+    accent: tui.Color,
+    tall: bool,
+    compact_strip: bool,
+    inner_cols: u64,
+    move msg: TuiMsg,
+) {
+    let card_bg = tui_rgb(TUI_BG_CARD)
+    let bcol = if active { accent } else { tui_rgb(TUI_BORDER_DIM) }
+    let lbl_fg = if active { accent } else { tui_rgb(TUI_TEXT_SECONDARY) }
+    let val_fg = tui_rgb(TUI_TEXT_PRIMARY)
+    let sub_fg = tui_rgb(TUI_TEXT_MUTED)
+    let show_inline_rate = val_text.len() + 1 + rate_text.len() <= inner_cols
+    if compact_strip {
+        // 2-row LeftThick accent card: drop rate before truncating value so primary KPI never clips!
+        v.col_keyed(key, width: .Fill, height: .fixed(2), background: card_bg, border: .LeftThick, border_color: bcol, padding: .x(1), clip: true) { v =>
+            v.on_click(move msg)
+            v.text(label, height: .fixed(1), foreground: lbl_fg, bold: active)
+            if show_inline_rate {
+                v.rich(height: .fixed(1)) { v =>
+                    v.span(val_text, .{ foreground: val_fg, bold: true })
+                    v.span(" ", .{})
+                    v.span(rate_text, .{ foreground: sub_fg })
+                }
+            } else {
+                v.text(val_text, height: .fixed(1), foreground: val_fg, bold: true)
+            }
+        }
+    } else {
+        let h: u16 = if tall { 5u16 } else { 4u16 }
+        v.col_keyed(key, width: .Fill, height: .fixed(h), background: card_bg, border: .Rounded, border_color: bcol, padding: .x(1), clip: true) { v =>
+            v.on_click(move msg)
+            v.text(label, height: .fixed(1), foreground: lbl_fg, bold: active)
+            if tall {
+                v.text(val_text, height: .fixed(1), foreground: val_fg, bold: true)
+                v.text(rate_text, height: .fixed(1), foreground: sub_fg)
+            } else if show_inline_rate {
+                v.rich(height: .fixed(1)) { v =>
+                    v.span(val_text, .{ foreground: val_fg, bold: true })
+                    v.span(" ", .{})
+                    v.span(rate_text, .{ foreground: sub_fg })
+                }
+            } else {
+                v.text(val_text, height: .fixed(1), foreground: val_fg, bold: true)
+            }
+        }
+    }
+}
+
+priv fn format_compact_rate_per_day(total: f64, days: i64, is_cost: bool) -> str {
+    let d = if days > 0 { days.to_f64() } else { 1.0 }
+    let avg = total / d
+    if is_cost {
+        let usd = "$"
+        if avg >= 10_000.0 {
+            "${usd}${format_count(std.f64.round(avg).to_u64())}/d"
+        } else if avg >= 100.0 {
+            "${usd}${format_u64_commas(std.f64.round(avg).to_u64())}/d"
+        } else {
+            "${format_usd(avg)}/d"
+        }
+    } else if avg >= 100.0 {
+        "${format_count(std.f64.round(avg).to_u64())}/d"
+    } else if avg >= 10.0 {
+        "${format_fixed(avg, 1)}/d"
+    } else {
+        "${format_fixed(avg, 2)}/d"
+    }
+}
+
+priv fn draw_kpi_row(
+    mut v: tui.View<TuiMsg>,
+    range: RangeData,
+    days: i64,
+    kind: Metric,
+    vw: u16,
+    vh: u16,
+    inner_w: u16,
+    tiny: bool,
+) {
+    let tok_s = format_count(range.total_tokens)
+    let sess_s = format_count(range.sessions)
+    let msg_s = format_count(range.total_messages)
+    let cost_s = format_usd(range.total_cost)
+
+    if tiny || vh < 18 || vw < 64 {
+        v.row_keyed("kpis", width: .Fill, height: .fixed(1), background: tui_rgb(TUI_BG_CARD), padding: .x(if vw < 24 { 0u8 } else { 1u8 }), clip: true) { v =>
+            if vw < 36 {
+                let active_val = match kind {
+                    .Tokens => "${tok_s} tok"
+                    .Sessions => "${sess_s} ses"
+                    .Messages => "${msg_s} msg"
+                    .Cost => cost_s
+                }
+                v.text(active_val, height: .fixed(1), foreground: tui_rgb(metric_accent_rgb(kind)), bold: true)
+            } else {
+                v.rich(height: .fixed(1)) { v =>
+                    v.span("${tok_s} tok", .{ foreground: tui_rgb(metric_accent_rgb(.Tokens)), bold: kind is .Tokens })
+                    v.span(" │ ", .{ foreground: tui_rgb(TUI_BORDER_DIM) })
+                    v.span("${sess_s} ses", .{ foreground: tui_rgb(metric_accent_rgb(.Sessions)), bold: kind is .Sessions })
+                    if vw >= 48 {
+                        v.span(" │ ", .{ foreground: tui_rgb(TUI_BORDER_DIM) })
+                        v.span("${msg_s} msg", .{ foreground: tui_rgb(metric_accent_rgb(.Messages)), bold: kind is .Messages })
+                    }
+                    v.span(" │ ", .{ foreground: tui_rgb(TUI_BORDER_DIM) })
+                    v.span(cost_s, .{ foreground: tui_rgb(metric_accent_rgb(.Cost)), bold: kind is .Cost })
+                }
+            }
+        }
+        return
+    }
+
+    let compact_strip = vh <= 26
+    let tall = vh >= 32
+    let short_rate = compact_strip || vw < 98
+    let tok_rate = if short_rate { format_compact_rate_per_day(range.total_tokens.to_f64(), days, false) } else { format_rate_per_day(range.total_tokens.to_f64(), days, false) }
+    let sess_rate = if short_rate { format_compact_rate_per_day(range.sessions.to_f64(), days, false) } else { format_rate_per_day(range.sessions.to_f64(), days, false) }
+    let msg_rate = if short_rate { format_compact_rate_per_day(range.total_messages.to_f64(), days, false) } else { format_rate_per_day(range.total_messages.to_f64(), days, false) }
+    let cost_rate = if short_rate { format_compact_rate_per_day(range.total_cost, days, true) } else { format_rate_per_day(range.total_cost, days, true) }
+    let row_h: u16 = if compact_strip { 2u16 } else if tall { 5u16 } else { 4u16 }
+    let per_card_w: u64 = if inner_w > 3 { (inner_w.to_u64() - 3) / 4 } else { 1 }
+    let chrome_x: u64 = if compact_strip { 3 } else { 4 }
+    let card_inner_w: u64 = if per_card_w > chrome_x { per_card_w - chrome_x } else { 0 }
+
+    v.row_keyed("kpis", width: .Fill, height: .fixed(row_h), gap: 1) { v =>
+        draw_kpi_card_box(mut v, "kpi_tok", "TOKENS", tok_s, tok_rate, kind is .Tokens, tui_rgb(metric_accent_rgb(.Tokens)), tall, compact_strip, card_inner_w, .SetMetric { idx: 0 })
+        draw_kpi_card_box(mut v, "kpi_sess", "SESSIONS", sess_s, sess_rate, kind is .Sessions, tui_rgb(metric_accent_rgb(.Sessions)), tall, compact_strip, card_inner_w, .SetMetric { idx: 1 })
+        draw_kpi_card_box(mut v, "kpi_msg", "MESSAGES", msg_s, msg_rate, kind is .Messages, tui_rgb(metric_accent_rgb(.Messages)), tall, compact_strip, card_inner_w, .SetMetric { idx: 2 })
+        draw_kpi_card_box(mut v, "kpi_cost", "API-EQUIV COST", cost_s, cost_rate, kind is .Cost, tui_rgb(metric_accent_rgb(.Cost)), tall, compact_strip, card_inner_w, .SetMetric { idx: 3 })
+    }
+}
+
+priv fn active_metric_col_title(kind: Metric) -> str {
+    match kind {
+        .Tokens => "TOKENS"
+        .Sessions => "SESS"
+        .Messages => "MSGS"
+        .Cost => "API-EQ"
+    }
+}
+
+priv fn draw_breakdown_table(
+    mut s: TuiAppState,
+    mut v: tui.View<TuiMsg>,
+    range: RangeData,
+    palette: Palette,
+    kind: Metric,
+    vw: u16,
+    tiny: bool,
+) {
+    let (rows_all, total) = group_entries_for_kind(range, kind)
+    s.table.clamp(rows_all.len(), s.table_view_rows)
+    let show_all_cols = vw >= 78
+    let show_mid_cols = vw >= 58 && !show_all_cols
+    let show_compact_cols = vw >= 30 && vw < 58
+    let show_share_only = vw >= 18 && vw < 30
+    let card_bg = tui_rgb(TUI_BG_CARD)
+    let sel_bg = tui_rgb(TUI_BG_ROW_SEL)
+    let border = tui_rgb(TUI_BORDER_DIM)
+    let fg_primary = tui_rgb(TUI_TEXT_PRIMARY)
+    let fg_sec = tui_rgb(TUI_TEXT_SECONDARY)
+    let fg_muted = tui_rgb(TUI_TEXT_MUTED)
+    let accent = tui_rgb(metric_accent_rgb(kind))
+    let col_title = if s.group_mode is .Harness { "HARNESS" } else { "MODEL" }
+    let tbl_border: tui.Border = if tiny { .None } else { .Rounded }
+    let tbl_pad_x: u8 = if vw < 24 { 0u8 } else { 1u8 }
+
+    v.col_keyed("table_box", width: .Fill, height: .Fill, background: card_bg, border: tbl_border, border_color: border, padding: .x(tbl_pad_x), clip: true) { v =>
+        // Column header row
+        v.row_keyed("tbl_hdr", width: .Fill, height: .fixed(1), gap: if vw < 24 { 0u8 } else { 1u8 }, clip: true) { v =>
+            v.text(if vw < 18 { col_title } else { "  ${col_title}" }, width: .Fill, height: .fixed(1), foreground: fg_sec, bold: true)
+            if show_all_cols {
+                v.text("SESS", width: .fixed(7), height: .fixed(1), align: .End, foreground: if kind is .Sessions { accent } else { fg_sec }, bold: kind is .Sessions)
+                v.text("MSGS", width: .fixed(8), height: .fixed(1), align: .End, foreground: if kind is .Messages { accent } else { fg_sec }, bold: kind is .Messages)
+                v.text("TOKENS", width: .fixed(9), height: .fixed(1), align: .End, foreground: if kind is .Tokens { accent } else { fg_sec }, bold: kind is .Tokens)
+                v.text("API-EQ", width: .fixed(9), height: .fixed(1), align: .End, foreground: if kind is .Cost { accent } else { fg_sec }, bold: kind is .Cost)
+                v.text("SHARE", width: .fixed(6), height: .fixed(1), align: .End, foreground: fg_sec, bold: true)
+            } else if show_mid_cols {
+                // Always display active metric column + complementary column + SHARE
+                let sec_title = if kind is .Cost { "TOKENS" } else { "API-EQ" }
+                v.text(active_metric_col_title(kind), width: .fixed(9), height: .fixed(1), align: .End, foreground: accent, bold: true)
+                v.text(sec_title, width: .fixed(9), height: .fixed(1), align: .End, foreground: fg_sec)
+                v.text("SHARE", width: .fixed(6), height: .fixed(1), align: .End, foreground: fg_sec, bold: true)
+            } else if show_compact_cols {
+                v.text(active_metric_col_title(kind), width: .fixed(8), height: .fixed(1), align: .End, foreground: accent, bold: true)
+                v.text("%", width: .fixed(5), height: .fixed(1), align: .End, foreground: fg_sec, bold: true)
+            } else if show_share_only {
+                v.text("%", width: .fixed(4), height: .fixed(1), align: .End, foreground: fg_sec, bold: true)
+            }
+        }
+
+        // Precompute visible row keys once so narrow viewports can strip redundant `provider/`
+        // prefixes via `swatch_label` without losing disambiguation between colliding short names.
+        let all_row_keys: Vec<str> = Vec.with_capacity(rows_all.len())
+        for r_i in 0..rows_all.len() {
+            all_row_keys.push(rows_all[r_i].key.clone())
+        }
+        let non_name_cols: u64 = (if tiny { 0u64 } else { 2u64 }) + (tbl_pad_x.to_u64() * 2) + (if vw < 18 { 0u64 } else { 3u64 }) + if show_all_cols {
+            7 + 8 + 9 + 9 + 6 + 5
+        } else if show_mid_cols {
+            9 + 9 + 6 + 3
+        } else if show_compact_cols {
+            8 + 5 + 2
+        } else if show_share_only {
+            4 + (if vw < 24 { 0u64 } else { 1u64 })
+        } else {
+            0u64
+        }
+        let name_budget: u64 = if vw.to_u64() > non_name_cols { vw.to_u64() - non_name_cols } else { 4u64 }
+
+        // Rows (`TableState` owns keyboard selection; rows stay non-focusable so Enter always
+        // activates `s.table.selected` while mouse clicks still route via `on_click`).
+        let (first, end) = s.table.visible_bounds(rows_all.len(), s.table_view_rows)
+        for i in first..end {
+            let row = rows_all[i]
+            let k = row.key
+            let c = palette.key_colors.lookup_str(k) ?? palette.other_color
+            let sess_n = range.group_sessions.lookup_str(k) ?? 0
+            let msg_n = range.group_messages.lookup_str(k) ?? 0
+            let tok_n = range.group_tokens.lookup_str(k) ?? 0
+            let raw_cost = range.group_cost.lookup_str(k) ?? 0.0
+            let pct: u64 = std.f64.round(normalized_share_ratio(row.value, rows_all.view_of(), total) * 100.0).to_u64()
+            let sel = i == s.table.selected
+            let row_bg = if sel { sel_bg } else { card_bg }
+            let prefix = if sel { "▸" } else { " " }
+            let full_k = sanitize_display_text(k)
+            let safe_k = if ui.tokens.str_width_with(full_k, v.width_method) > name_budget {
+                sanitize_display_text(swatch_label(k, all_row_keys.view_of()))
+            } else {
+                full_k
+            }
+
+            v.indexed(i) { v =>
+                v.row_keyed("row", width: .Fill, height: .fixed(1), background: row_bg, gap: if vw < 24 { 0u8 } else { 1u8 }, clip: true) { v =>
+                    v.on_click(.ActivateRow { idx: i })
+                    if vw < 18 {
+                        v.text(safe_k, width: .Fill, height: .fixed(1), foreground: if sel { accent } else { fg_primary }, bold: sel)
+                    } else {
+                        v.rich(width: .Fill, height: .fixed(1)) { v =>
+                            v.span(prefix, .{ foreground: accent, bold: sel })
+                            v.span("● ", .{ foreground: tui_rgb(c) })
+                            v.span(safe_k, .{ foreground: fg_primary, bold: sel })
+                        }
+                    }
+                    if show_all_cols {
+                        v.text(format_count(sess_n), width: .fixed(7), height: .fixed(1), align: .End, foreground: if kind is .Sessions { fg_primary } else { fg_sec }, bold: sel || (kind is .Sessions))
+                        v.text(format_count(msg_n), width: .fixed(8), height: .fixed(1), align: .End, foreground: if kind is .Messages { fg_primary } else { fg_sec }, bold: sel || (kind is .Messages))
+                        v.text(format_count(tok_n), width: .fixed(9), height: .fixed(1), align: .End, foreground: if kind is .Tokens { fg_primary } else { fg_sec }, bold: sel || (kind is .Tokens))
+                        v.text(format_usd(raw_cost), width: .fixed(9), height: .fixed(1), align: .End, foreground: if raw_cost > 0.0 { if kind is .Cost { fg_primary } else { fg_sec } } else { fg_muted }, bold: sel || (kind is .Cost))
+                        v.text("${pct}%", width: .fixed(6), height: .fixed(1), align: .End, foreground: if sel { accent } else { fg_sec }, bold: sel)
+                    } else if show_mid_cols {
+                        let active_str = match kind {
+                            .Sessions => format_count(sess_n)
+                            .Messages => format_count(msg_n)
+                            .Tokens => format_count(tok_n)
+                            .Cost => format_usd(raw_cost)
+                        }
+                        let sec_str = if kind is .Cost { format_count(tok_n) } else { format_usd(raw_cost) }
+                        let sec_fg = if kind is .Cost || raw_cost > 0.0 { fg_sec } else { fg_muted }
+                        v.text(active_str, width: .fixed(9), height: .fixed(1), align: .End, foreground: fg_primary, bold: true)
+                        v.text(sec_str, width: .fixed(9), height: .fixed(1), align: .End, foreground: sec_fg, bold: sel)
+                        v.text("${pct}%", width: .fixed(6), height: .fixed(1), align: .End, foreground: if sel { accent } else { fg_sec }, bold: sel)
+                    } else if show_compact_cols {
+                        v.text(format_metric_value(row.value, kind), width: .fixed(8), height: .fixed(1), align: .End, foreground: fg_primary, bold: sel)
+                        v.text("${pct}%", width: .fixed(5), height: .fixed(1), align: .End, foreground: if sel { accent } else { fg_sec }, bold: sel)
+                    } else if show_share_only {
+                        v.text("${pct}%", width: .fixed(4), height: .fixed(1), align: .End, foreground: if sel { accent } else { fg_sec }, bold: sel)
+                    }
+                }
+            }
+        }
+        if rows_all.is_empty() {
+            if range.sessions > 0 {
+                v.text("(${format_count(range.sessions)} sessions recorded, no model attribution)", foreground: fg_sec)
+            } else {
+                v.text("(no sessions recorded in this window)", foreground: fg_sec)
+            }
+        }
+    }
+}
+
+/// Responsive native Blood `pkg/tui` dashboard layout with calendar heatmap, peak-preserving
+/// sparkline, Hamilton share bar, interactive multi-column table, and modal overlays.
+pub fn draw_tui_app(mut s: TuiAppState, mut v: tui.View<TuiMsg>) {
+    let range = s.ranges.get(s.range_idx)
+    let requested = metric_from_idx(s.mode_idx)
+    let gm = graph_metric_for_range(range, requested)
+    let kind = gm.kind
+    let palette = choose_palette(range, kind, s.group_mode, 6)
+    let days = RANGE_DAYS[s.range_idx]
+    let vw = v.width()
+    let vh = v.height()
+    let tiny = vw < 64 || vh < 18
+    let pad_x: u8 = if vw >= 84 { 1u8 } else { 0u8 }
+    let inner_w: u16 = if vw > (pad_x.to_u16() * 2) { vw - (pad_x.to_u16() * 2) } else { vw }
+    let root_bg = tui_rgb(TUI_BG_ROOT)
+
+    let kpi_rows: u64 = if tiny {
+        1u64
+    } else if vh <= 26 {
+        2u64
+    } else if vh >= 32 {
+        5u64
+    } else {
+        4u64
+    }
+
+    let show_charts = !tiny && vh >= 22 && inner_w >= 64
+    let compact_charts = vh < 32 || inner_w < 96
+    let chart_h: u16 = if !show_charts {
+        0u16
+    } else if compact_charts {
+        7u16
+    } else {
+        11u16
+    }
+    let spark_bar_rows: u16 = if compact_charts { 4u16 } else { 8u16 }
+    let show_share = vh >= 12 && vw >= 20
+    let share_rows: u64 = if show_share { 2u64 } else { 0u64 }
+    let show_footer = vh >= 6
+    let footer_rows: u64 = if show_footer { 1u64 } else { 0u64 }
+
+    let table_chrome: u64 = if tiny { 1u64 } else { 3u64 }
+    let used_rows = 1u64 + kpi_rows + chart_h.to_u64() + share_rows + footer_rows + table_chrome
+    s.table_view_rows = if vh.to_u64() > used_rows { vh.to_u64() - used_rows } else { 1u64 }
+
+    s.charts_visible = show_charts
+    s.charts_compact = compact_charts
+    s.spark_bar_rows = spark_bar_rows
+    if show_charts {
+        let split_w = if inner_w > 1 { inner_w - 1 } else { inner_w }
+        let hm_pct: u64 = if days == 365 { 62u64 } else if compact_charts { 56u64 } else { 58u64 }
+        let hm_cols_u = (split_w.to_u64() * hm_pct) / 100u64
+        let hm_cols: u16 = if hm_cols_u < 24 { 24u16 } else if hm_cols_u + 16 > split_w.to_u64() { split_w / 2 } else { hm_cols_u.to_u16() }
+        let spark_cols: u16 = if split_w > hm_cols { split_w - hm_cols } else { 16u16 }
+        let chart_y: u16 = (1u64 + kpi_rows).to_u16()
+        s.hm_rect = ChartRect { x: pad_x.to_u16(), y: chart_y, w: hm_cols, h: chart_h }
+        s.sp_rect = ChartRect { x: pad_x.to_u16() + hm_cols + 1, y: chart_y, w: spark_cols, h: chart_h }
+    } else {
+        s.hm_rect = ChartRect {}
+        s.sp_rect = ChartRect {}
+    }
+
+    v.col_keyed("root", width: .Fill, height: .Fill, background: root_bg, padding: .x(pad_x), gap: 0, clip: true) { v =>
+        draw_header_bar(s, mut v, requested, kind, vw, tiny)
+        draw_kpi_row(mut v, range, days, kind, vw, vh, inner_w, tiny)
+
+        if show_charts {
+            let hm_cols = s.hm_rect.w
+            let spark_cols = s.sp_rect.w
+            v.row_keyed("charts", width: .Fill, height: .fixed(chart_h), gap: 1, clip: true) { v =>
+                v.box_keyed("hm_wrap", width: .fixed(hm_cols), height: .fixed(chart_h), clip: true) { v =>
+                    draw_heatmap_panel(mut v, range, palette, requested, s.selected_day_num, hm_cols, compact_charts)
+                }
+                v.box_keyed("sp_wrap", width: .Fill, height: .fixed(chart_h), clip: true) { v =>
+                    draw_sparkline_panel(mut v, range, palette, requested, s.selected_day_num, spark_cols, spark_bar_rows)
+                }
+            }
+        }
+
+        if show_share {
+            draw_share_bar_panel(mut v, range, palette, kind, inner_w)
+        }
+
+        draw_breakdown_table(mut s, mut v, range, palette, kind, vw, tiny)
+
+        if show_footer {
+            let has_back = !s.drill_stack.is_empty()
+            let hint_left = if vw < 28 {
+                "1-4 ? q"
+            } else if tiny {
+                "1-4 Tab g Enter ? q"
+            } else if vw < 108 {
+                if has_back {
+                    "1-4 rng  Tab met  g grp  Esc back  d day  r ref  ? help  q quit"
+                } else {
+                    "1-4 rng  Tab met  g grp  f flt  Enter drill  d day  ? help  q quit"
+                }
+            } else if has_back {
+                "1-4 range  Tab metric  g group  Esc back  Enter detail  [/] day  d inspect  r refresh  ? help  q quit"
+            } else {
+                "1-4 range  Tab metric  g group  f filter  Enter drill  [/] day  d inspect  r refresh  ? help  q quit"
+            }
+            let right_txt = if vw < 34 {
+                ""
+            } else if !s.status_msg.is_empty() {
+                s.status_msg
+            } else {
+                day_num_to_key(s.selected_day_num)
+            }
+            tui.kit.status_bar(mut v, "footer", hint_left, right_txt)
+        }
+    }
+
+    match s.modal {
+        .None => {}
+        .Help => draw_help_modal(mut v, s)
+        .DayInspector { day_num } => draw_day_inspector_modal(mut v, s, day_num)
+        .ModelDetail { row_idx } => draw_model_detail_modal(mut v, s, row_idx)
+    }
+}
+
+pub fn run_tui_app(mut state: TuiAppState) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+} {
+    let caps = terminal.caps_from_env()
+    let cfg = tui.RunConfig {
+        alt_screen: true,
+        mouse: true,
+        title: "agent-breakdown",
+    }
+    let rt = tui.Runtime.new<TuiMsg>(80u16, 24u16, ui.tokens.Theme.Dark, caps, cfg)
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    if !wch.is_open() {
+        std.sys.Stdio.eprintln("agent-breakdown-blood-tui: failed to open terminal wake channel (status=${wch.status()})")
+        return 1u8
+    }
+    let rx_ch = std.sync.Channel.new<TuiMsg>(32u64)
+    defer {
+        rx_ch.close()
+        let _ = std.sync.Channel.into_vec<TuiMsg>(move rx_ch)
+    }
+
+    let rc = tui.run(
+        mut rt,
+        mut state,
+        cfg,
+        wch,
+        rx_ch,
+        { mut s, mut v => draw_tui_app(mut s, mut v) },
+        { mut s, move msg =>
+            if msg is .Refresh {
+                let ds = load_all_sessions(s.sessions_dir, s.no_cache)
+                tui_state_apply_dataset(mut s, move ds)
+                tui.Action.Redraw
+            } else {
+                tui_state_update(mut s, move msg)
+            }
+        },
+        { mut s, ev, _ =>
+            let (act, want_refresh) = tui_handle_event_pure(mut s, ev)
+            if want_refresh {
+                let ds = load_all_sessions(s.sessions_dir, s.no_cache)
+                tui_state_apply_dataset(mut s, move ds)
+                tui.Action.Redraw
+            } else {
+                act
+            }
+        },
+    )
+    if rc == 0 { 0u8 } else { 1u8 }
+}

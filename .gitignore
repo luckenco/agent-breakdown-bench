@@ -1,0 +1,7 @@
+rust/target/
+blood/.blood/
+blood/agent-breakdown-blood-tui
+runs/
+__pycache__/
+*.pyc
+.DS_Store
