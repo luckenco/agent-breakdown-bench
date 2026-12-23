@@ -38,6 +38,41 @@ fn pricing_tiers_and_suffix_stripping() {
 }
 
 #[test]
+fn pricing_snapshot_tracks_ordered_catalog_contents() {
+    let dir = temp_dir("pricing");
+    let path = dir.join("pricing.bin");
+    let first = dir.join("a.json");
+    let second = dir.join("b.json");
+    let source = r#"{"p":{"m":{"id":"vendor/test-rate","cost":{"input":2,"tiers":[{"inputTokensAbove":10,"input":6}]}}}}"#;
+    fs::write(&second, source.replace(":6", ":9")).unwrap();
+    fs::write(&first, source).unwrap();
+    let time = SystemTime::now();
+    filetime_set(&first, time);
+
+    let load = || {
+        let p = PricingCatalog::load_from_dirs(vec![dir.clone()], Some(&path));
+        let cost = p.estimate_api_cost("test-rate", 1_000_000.0, 0.0, 0.0, 0.0, true);
+        (cost, p.fingerprint)
+    };
+    let cold = load();
+    assert_eq!(cold.0, 6.0);
+    assert_eq!(load(), cold);
+    // Keep length and mtime identical while changing the effective tier.
+    fs::write(&first, source.replace(":6", ":7")).unwrap();
+    filetime_set(&first, time);
+    let changed = load();
+    assert_eq!(changed.0, 7.0);
+    assert_ne!(changed.1, cold.1);
+    fs::write(&path, b"truncated").unwrap();
+    assert_eq!(load(), changed);
+    fs::remove_file(first).unwrap();
+    assert_eq!(load().0, 9.0);
+    fs::remove_file(second).unwrap();
+    assert_eq!(load().0, 0.0);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn cache_integrity_and_invalidation() {
     let dir = temp_dir("cache");
     let path = dir.join("cache.bin");
@@ -450,11 +485,11 @@ fn tui_app_navigation_drilldown_and_render_sizes() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let mut modal_app = App::new(sessions.clone(), today, None, 1, 0, "all".into(), GroupMode::Harness, 12.3);
     modal_app.show_help = true;
-    handle_key_event(&mut modal_app, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), None, None);
-    handle_key_event(&mut modal_app, KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE), None, None);
+    handle_key_event(&mut modal_app, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    handle_key_event(&mut modal_app, KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
     assert_eq!(modal_app.group_mode, GroupMode::Harness, "help modal must swallow g");
     assert_eq!(modal_app.range_idx, 1, "help modal must swallow 3");
-    handle_key_event(&mut modal_app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), None, None);
+    handle_key_event(&mut modal_app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     assert!(!modal_app.show_help);
 
     // Scroll offset clamping when result set shrinks or empties.

@@ -1,6 +1,6 @@
 # Benchmark & Hillclimb Results
 
-- **Updated**: `2026-12-23T18:47:31.805284+00:00`
+- **Updated**: `2026-12-23T18:59:44.359580+00:00`
 - **Score formula** (lower is better, scale-invariant geomean): `sqrt(cold_1y_ms * warm_1y_ascii_ms)`
 
 ## Scoreboard
@@ -14,7 +14,7 @@
 
 | Target | Rounds Run | Kept | API-eq Spend | LLM Time | Build Time | Bench Time | Total Tokens |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `rust` | 6 | 2 | $7.16 | 2212.7s | 0.4s | 62.5s | 3,819,827 |
+| `rust` | 7 | 3 | $8.64 | 2936.6s | 0.4s | 70.9s | 4,786,274 |
 
 ## Rust Hillclimb Rounds
 
@@ -26,3 +26,4 @@
 | 4 | REVERT | 164.86 | 615.9 ms | 44.1 ms | 62.4 M | $1.30 | $4.50 | Reuse pre-hashed event identities in pre-sized, borrowed-key deduplication tables for Pi, OMP, and Claude. |
 | 5 | KEEP | 149.50 | 482.0 ms | 46.4 ms | 70.3 M | $1.41 | $5.91 | Selectively deserialize JSONL accounting fields to avoid constructing full transcript trees during cold scans. |
 | 6 | KEEP | 140.66 | 484.5 ms | 40.8 ms | 61.3 M | $1.25 | $7.16 | Share daily totals for single-model sessions, allocating separate model breakdowns only when a second model appears. |
+| 7 | KEEP | 131.47 | 484.2 ms | 35.7 ms | 58.8 M | $1.47 | $8.64 | Cache resolved pricing catalogs behind ordered content fingerprints, avoiding repeated JSON parsing while preserving real leaf-stat validation. |

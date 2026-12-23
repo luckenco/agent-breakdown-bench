@@ -26,7 +26,6 @@ pub struct NavSnapshot {
 pub struct App {
     pub sessions: Vec<SessionRecord>,
     pub today: NaiveDate,
-    #[allow(dead_code)]
     pub sessions_dir: Option<PathBuf>,
     pub range_idx: usize,
     pub mode_idx: usize,

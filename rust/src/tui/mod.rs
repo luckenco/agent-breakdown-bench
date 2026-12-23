@@ -1,9 +1,7 @@
 pub mod app;
 pub mod ui;
 
-use crate::cache::AppCache;
-use crate::model::{tz_fingerprint, GroupMode};
-use crate::pricing::PricingCatalog;
+use crate::model::GroupMode;
 use crate::tui::app::App;
 use crossterm::cursor::Show;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -18,7 +16,6 @@ use ratatui::Terminal;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
 
 static TERM_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -42,12 +39,7 @@ impl Drop for TermGuard {
 }
 
 /// Processes a single key event; returns `true` if the event loop should exit.
-pub fn handle_key_event(
-    app: &mut App,
-    key: KeyEvent,
-    pricing: Option<&PricingCatalog>,
-    sessions_dir: Option<&PathBuf>,
-) -> bool {
+pub fn handle_key_event(app: &mut App, key: KeyEvent) -> bool {
     if key.kind != KeyEventKind::Press {
         return false;
     }
@@ -136,33 +128,15 @@ pub fn handle_key_event(
             app.day_focus = !app.day_focus;
         }
         KeyCode::Char('r') | KeyCode::Char('R') => {
-            if let Some(pricing) = pricing {
-                let t0 = Instant::now();
-                let tz_fp = tz_fingerprint();
-                let mut cache = if sessions_dir.is_some() {
-                    AppCache::empty(pricing.fingerprint, tz_fp)
-                } else {
-                    AppCache::load(pricing.fingerprint, tz_fp)
-                };
-                let (today, sessions, dirty) =
-                    crate::load_all_sessions(sessions_dir, pricing, &mut cache);
-                if dirty && sessions_dir.is_none() {
-                    cache.save();
-                }
-                let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                app.replace_data(sessions, today, ms);
-            }
+            let (today, sessions, ms) = crate::load_sessions(app.sessions_dir.as_ref());
+            app.replace_data(sessions, today, ms);
         }
         _ => {}
     }
     false
 }
 
-pub fn run_interactive(
-    mut app: App,
-    pricing: &PricingCatalog,
-    sessions_dir: Option<&PathBuf>,
-) -> io::Result<()> {
+pub fn run_interactive(mut app: App) -> io::Result<()> {
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal();
@@ -186,7 +160,7 @@ pub fn run_interactive(
         let mut needs_draw = false;
         match event::read()? {
             Event::Key(key) => {
-                if handle_key_event(&mut app, key, Some(pricing), sessions_dir) {
+                if handle_key_event(&mut app, key) {
                     break;
                 }
                 needs_draw = true;

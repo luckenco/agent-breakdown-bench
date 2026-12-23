@@ -24,7 +24,26 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::time::Instant;
 
-pub(crate) fn load_all_sessions(
+fn load_sessions(sessions_dir: Option<&PathBuf>) -> (chrono::NaiveDate, Vec<SessionRecord>, f64) {
+    let t0 = Instant::now();
+    let tz_fp = tz_fingerprint();
+    let (pricing, mut cache) = if sessions_dir.is_some() {
+        let pricing = PricingCatalog::load();
+        let cache = AppCache::empty(pricing.fingerprint, tz_fp);
+        (pricing, cache)
+    } else {
+        let pricing = PricingCatalog::load_cached();
+        let cache = AppCache::load(pricing.fingerprint, tz_fp);
+        (pricing, cache)
+    };
+    let (today, sessions, dirty) = load_all_sessions(sessions_dir, &pricing, &mut cache);
+    if dirty && sessions_dir.is_none() {
+        cache.save();
+    }
+    (today, sessions, t0.elapsed().as_secs_f64() * 1000.0)
+}
+
+fn load_all_sessions(
     sessions_dir_override: Option<&PathBuf>,
     pricing: &PricingCatalog,
     cache: &mut AppCache,
@@ -174,20 +193,7 @@ fn main() {
         }
     };
 
-    let t0 = Instant::now();
-    let pricing = PricingCatalog::load();
-    let tz_fp = tz_fingerprint();
-    let mut cache = if opts.sessions_dir.is_some() {
-        AppCache::empty(pricing.fingerprint, tz_fp)
-    } else {
-        AppCache::load(pricing.fingerprint, tz_fp)
-    };
-    let (today, sessions, dirty) =
-        load_all_sessions(opts.sessions_dir.as_ref(), &pricing, &mut cache);
-    if dirty && opts.sessions_dir.is_none() {
-        cache.save();
-    }
-    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let (today, sessions, load_ms) = load_sessions(opts.sessions_dir.as_ref());
 
     let interactive =
         !opts.once && !opts.ascii && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -228,14 +234,14 @@ fn main() {
     let app = tui::app::App::new(
         sessions,
         today,
-        opts.sessions_dir.clone(),
+        opts.sessions_dir,
         opts.range_idx,
         opts.mode_idx,
         opts.harness_filter,
         opts.group_mode,
         load_ms,
     );
-    if let Err(e) = tui::run_interactive(app, &pricing, opts.sessions_dir.as_ref()) {
+    if let Err(e) = tui::run_interactive(app) {
         eprintln!("agent-breakdown-tui: {e}");
         std::process::exit(1);
     }

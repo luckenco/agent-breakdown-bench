@@ -1,14 +1,22 @@
 use crate::model::{DayKey, SessionRecord};
 use crate::pricing::xdg_cache_dir;
 use bincode::Options;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-const CACHE_MAGIC: &[u8; 8] = b"ABTUI003";
 pub const CACHE_SCHEMA_VERSION: u32 = 3;
+const SESSION_CACHE: CacheFormat = CacheFormat {
+    magic: *b"ABTUI003",
+    version: CACHE_SCHEMA_VERSION,
+};
+
+pub struct CacheFormat {
+    pub magic: [u8; 8],
+    pub version: u32,
+}
 /// Hard cap on cache file payload size (256 MiB) to guard against corrupt/oversized cache DoS.
 const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 const HEADER_LEN: usize = 8 + 4 + 8 + 8; // magic + version + fnv64 checksum + payload_len
@@ -191,49 +199,7 @@ impl AppCache {
     }
 
     pub fn load_from_path(path: &Path, pricing_fingerprint: u64, tz_fingerprint: u64) -> Self {
-        let Ok(meta) = fs::metadata(path) else {
-            return Self::empty(pricing_fingerprint, tz_fingerprint);
-        };
-        if meta.len() < HEADER_LEN as u64 || meta.len() > MAX_CACHE_BYTES + HEADER_LEN as u64 {
-            return Self::empty(pricing_fingerprint, tz_fingerprint);
-        }
-        let Ok(mut file) = fs::File::open(path) else {
-            return Self::empty(pricing_fingerprint, tz_fingerprint);
-        };
-        let mut header = [0u8; HEADER_LEN];
-        if file.read_exact(&mut header).is_err() {
-            return Self::empty(pricing_fingerprint, tz_fingerprint);
-        }
-        if &header[0..8] != CACHE_MAGIC {
-            return Self::empty(pricing_fingerprint, tz_fingerprint);
-        }
-        let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
-        if version != CACHE_SCHEMA_VERSION {
-            return Self::empty(pricing_fingerprint, tz_fingerprint);
-        }
-        let expected_sum = u64::from_le_bytes(header[12..20].try_into().unwrap());
-        let payload_len = u64::from_le_bytes(header[20..28].try_into().unwrap());
-        if payload_len > MAX_CACHE_BYTES || payload_len + HEADER_LEN as u64 != meta.len() {
-            return Self::empty(pricing_fingerprint, tz_fingerprint);
-        }
-
-        let mut payload = Vec::new();
-        if payload.try_reserve_exact(payload_len as usize).is_err() {
-            return Self::empty(pricing_fingerprint, tz_fingerprint);
-        }
-        if file
-            .take(payload_len)
-            .read_to_end(&mut payload)
-            .map(|n| n as u64 != payload_len)
-            .unwrap_or(true)
-        {
-            return Self::empty(pricing_fingerprint, tz_fingerprint);
-        }
-        if fnv1a_64(&payload) != expected_sum {
-            return Self::empty(pricing_fingerprint, tz_fingerprint);
-        }
-
-        let Ok(cache): Result<AppCache, _> = bincode_options().deserialize(&payload) else {
+        let Some(cache) = SESSION_CACHE.read::<Self>(path) else {
             return Self::empty(pricing_fingerprint, tz_fingerprint);
         };
         if cache.version != CACHE_SCHEMA_VERSION
@@ -246,26 +212,54 @@ impl AppCache {
     }
 
     pub fn save(&self) {
-        let dir = xdg_cache_dir();
-        if fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-        let final_path = Self::cache_path();
-        let _ = self.save_to_path(&final_path);
+        let _ = self.save_to_path(&Self::cache_path());
     }
 
     pub fn save_to_path(&self, final_path: &Path) -> std::io::Result<()> {
+        SESSION_CACHE.write(final_path, self)
+    }
+}
+
+impl CacheFormat {
+    pub fn read<T: DeserializeOwned>(&self, path: &Path) -> Option<T> {
+        let mut file = fs::File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        if len < HEADER_LEN as u64 || len > MAX_CACHE_BYTES + HEADER_LEN as u64 {
+            return None;
+        }
+        let mut header = [0u8; HEADER_LEN];
+        file.read_exact(&mut header).ok()?;
+        let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        if header[0..8] != self.magic || version != self.version {
+            return None;
+        }
+        let expected_sum = u64::from_le_bytes(header[12..20].try_into().unwrap());
+        let payload_len = u64::from_le_bytes(header[20..28].try_into().unwrap());
+        if payload_len != len - HEADER_LEN as u64 {
+            return None;
+        }
+
+        let mut payload = Vec::new();
+        payload.try_reserve_exact(payload_len as usize).ok()?;
+        let n = file.take(payload_len).read_to_end(&mut payload).ok()?;
+        if n as u64 != payload_len || fnv1a_64(&payload) != expected_sum {
+            return None;
+        }
+        bincode_options().deserialize(&payload).ok()
+    }
+
+    pub fn write<T: Serialize>(&self, final_path: &Path, value: &T) -> std::io::Result<()> {
         let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
-        let tmp_path = parent.join(format!("cache-v3.{}.tmp", std::process::id()));
+        let tmp_path = final_path.with_extension(format!("{}.tmp", std::process::id()));
         let payload = bincode_options()
-            .serialize(self)
+            .serialize(value)
             .map_err(std::io::Error::other)?;
         let sum = fnv1a_64(&payload);
         let write_res = (|| -> std::io::Result<()> {
             let mut file = fs::File::create(&tmp_path)?;
-            file.write_all(CACHE_MAGIC)?;
-            file.write_all(&CACHE_SCHEMA_VERSION.to_le_bytes())?;
+            file.write_all(&self.magic)?;
+            file.write_all(&self.version.to_le_bytes())?;
             file.write_all(&sum.to_le_bytes())?;
             file.write_all(&(payload.len() as u64).to_le_bytes())?;
             file.write_all(&payload)?;

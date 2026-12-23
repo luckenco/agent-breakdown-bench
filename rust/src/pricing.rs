@@ -1,9 +1,17 @@
+use crate::cache::CacheFormat;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+
+// Bump when fallback rates or catalog resolution rules change.
+const PRICING_CACHE: CacheFormat = CacheFormat {
+    magic: *b"ABPRC001",
+    version: 1,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PricingTier {
@@ -35,18 +43,32 @@ impl ModelRate {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct PricingSnapshot {
+    source_hash: u64,
+    catalog: PricingCatalog,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct PricingCatalog {
     rates: HashMap<String, ModelRate>,
+    #[serde(skip)]
     lookup_cache: RwLock<HashMap<String, Option<ModelRate>>>,
     pub fingerprint: u64,
 }
 
 impl PricingCatalog {
     pub fn load() -> Self {
-        let mut rates = fallback_pricing();
-        let data_dirs = catalog_data_dirs();
-        let mut fp: u64 = 0x517cc1b727220a95 ^ 1; // bump version when fallback changes
+        Self::load_from_dirs(catalog_data_dirs(), None)
+    }
 
+    pub fn load_cached() -> Self {
+        let path = xdg_cache_dir().join("pricing-v1.bin");
+        Self::load_from_dirs(catalog_data_dirs(), Some(&path))
+    }
+
+    pub(crate) fn load_from_dirs(data_dirs: Vec<PathBuf>, cache_path: Option<&Path>) -> Self {
+        let mut sources = Vec::new();
         for dir in data_dirs {
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
@@ -58,72 +80,88 @@ impl PricingCatalog {
                 .collect();
             paths.sort();
 
-            for path in paths {
-                let Ok(content) = fs::read_to_string(&path) else {
+            sources.extend(paths.into_iter().filter_map(|path| fs::read_to_string(path).ok()));
+        }
+
+        let Some(path) = cache_path.filter(|_| !sources.is_empty()) else {
+            return Self::resolve(sources);
+        };
+        // Order determines first-wins precedence. Hash the exact inputs we would
+        // parse, so even same-size edits with preserved mtimes invalidate rates.
+        let mut hasher = DefaultHasher::new();
+        sources.hash(&mut hasher);
+        let source_hash = hasher.finish();
+        if let Some(hit) = PRICING_CACHE.read::<PricingSnapshot>(path) {
+            if hit.source_hash == source_hash {
+                return hit.catalog;
+            }
+        }
+        let snapshot = PricingSnapshot {
+            source_hash,
+            catalog: Self::resolve(sources),
+        };
+        let _ = PRICING_CACHE.write(path, &snapshot);
+        snapshot.catalog
+    }
+
+    fn resolve(sources: Vec<String>) -> Self {
+        let mut rates = fallback_pricing();
+        let mut fp: u64 = 0x517cc1b727220a95 ^ u64::from(PRICING_CACHE.version);
+        for content in sources {
+            let Ok(Value::Object(root)) = serde_json::from_str(&content) else {
+                continue;
+            };
+            for group in root.values() {
+                let Some(group_map) = group.as_object() else {
                     continue;
                 };
-                let Ok(Value::Object(root)) = serde_json::from_str(&content) else {
-                    continue;
-                };
-                for group in root.values() {
-                    let Some(group_map) = group.as_object() else {
+                for entry in group_map.values() {
+                    let Some(entry_obj) = entry.as_object() else {
                         continue;
                     };
-                    for entry in group_map.values() {
-                        let Some(entry_obj) = entry.as_object() else {
-                            continue;
-                        };
-                        let Some(raw_id) = entry_obj.get("id").and_then(Value::as_str) else {
-                            continue;
-                        };
-                        let Some(cost) = entry_obj.get("cost").and_then(Value::as_object) else {
-                            continue;
-                        };
-                        let inp = cost.get("input").and_then(Value::as_f64).unwrap_or(0.0);
-                        let out = cost.get("output").and_then(Value::as_f64).unwrap_or(0.0);
-                        // Skip $0 subscription-wrapper entries so underlying API prices win.
-                        if inp <= 0.0 && out <= 0.0 {
-                            continue;
+                    let Some(raw_id) = entry_obj.get("id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(cost) = entry_obj.get("cost").and_then(Value::as_object) else {
+                        continue;
+                    };
+                    let inp = cost.get("input").and_then(Value::as_f64).unwrap_or(0.0);
+                    let out = cost.get("output").and_then(Value::as_f64).unwrap_or(0.0);
+                    // Skip $0 subscription-wrapper entries so underlying API prices win.
+                    if inp <= 0.0 && out <= 0.0 {
+                        continue;
+                    }
+                    let cache_read = cost.get("cacheRead").and_then(Value::as_f64).unwrap_or(0.0);
+                    let cache_write = cost.get("cacheWrite").and_then(Value::as_f64).unwrap_or(0.0);
+                    let mut tiers = Vec::new();
+                    if let Some(arr) = cost.get("tiers").and_then(Value::as_array) {
+                        for t in arr {
+                            let Some(to) = t.as_object() else { continue };
+                            let Some(above) = to.get("inputTokensAbove").and_then(Value::as_f64)
+                            else {
+                                continue;
+                            };
+                            tiers.push(PricingTier {
+                                input_tokens_above: above,
+                                input: to.get("input").and_then(Value::as_f64),
+                                output: to.get("output").and_then(Value::as_f64),
+                                cache_read: to.get("cacheRead").and_then(Value::as_f64),
+                                cache_write: to.get("cacheWrite").and_then(Value::as_f64),
+                            });
                         }
-                        let cache_read = cost
-                            .get("cacheRead")
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0);
-                        let cache_write = cost
-                            .get("cacheWrite")
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0);
-                        let mut tiers = Vec::new();
-                        if let Some(arr) = cost.get("tiers").and_then(Value::as_array) {
-                            for t in arr {
-                                let Some(to) = t.as_object() else { continue };
-                                let Some(above) =
-                                    to.get("inputTokensAbove").and_then(Value::as_f64)
-                                else {
-                                    continue;
-                                };
-                                tiers.push(PricingTier {
-                                    input_tokens_above: above,
-                                    input: to.get("input").and_then(Value::as_f64),
-                                    output: to.get("output").and_then(Value::as_f64),
-                                    cache_read: to.get("cacheRead").and_then(Value::as_f64),
-                                    cache_write: to.get("cacheWrite").and_then(Value::as_f64),
-                                });
-                            }
-                        }
-                        let rate = ModelRate {
-                            input: inp,
-                            output: out,
-                            cache_read,
-                            cache_write,
-                            tiers,
-                        };
-                        let id = raw_id.to_lowercase();
-                        rates.entry(id.clone()).or_insert_with(|| rate.clone());
-                        if let Some(slash) = id.rfind('/') {
-                            let bare = id[slash + 1..].to_string();
-                            rates.entry(bare).or_insert(rate);
-                        }
+                    }
+                    let rate = ModelRate {
+                        input: inp,
+                        output: out,
+                        cache_read,
+                        cache_write,
+                        tiers,
+                    };
+                    let id = raw_id.to_lowercase();
+                    rates.entry(id.clone()).or_insert_with(|| rate.clone());
+                    if let Some(slash) = id.rfind('/') {
+                        let bare = id[slash + 1..].to_string();
+                        rates.entry(bare).or_insert(rate);
                     }
                 }
             }
