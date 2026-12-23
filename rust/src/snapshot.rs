@@ -65,6 +65,7 @@ impl Inputs {
             traces.join("antigravity/transcripts"),
         ];
         let claude_roots = [home.join(".claude/projects"), traces.join("claude/projects")];
+        let cache_dir = xdg_cache_dir();
         let mut pi = Vec::new();
         let mut omp = Vec::new();
         let mut claude = Vec::new();
@@ -72,7 +73,7 @@ impl Inputs {
         let mut candidate = None;
         let pricing = rayon::in_place_scope(|scope| {
             scope.spawn(|_| {
-                let path = xdg_cache_dir().join("activity-v1.bin");
+                let path = cache_dir.join("activity-v1.bin");
                 let Some(s) = ACTIVITY_CACHE.read::<Snapshot>(&path) else {
                     return;
                 };
@@ -90,9 +91,15 @@ impl Inputs {
                     candidate = Some((s.inputs, prepared));
                 }
             });
-            scope.spawn(|_| pi = session_files(&pi_roots, cutoff));
-            scope.spawn(|_| omp = session_files(&omp_roots, cutoff));
-            scope.spawn(|_| claude = session_files(&claude_roots, cutoff));
+            scope.spawn(|_| {
+                pi = session_files(&pi_roots, cutoff, Some(&cache_dir.join("pi-dirs.bin")));
+            });
+            scope.spawn(|_| {
+                omp = session_files(&omp_roots, cutoff, Some(&cache_dir.join("omp-dirs.bin")));
+            });
+            scope.spawn(|_| {
+                claude = session_files(&claude_roots, cutoff, Some(&cache_dir.join("claude-dirs.bin")));
+            });
             scope.spawn(|_| ag = antigravity::transcript_files(&ag_roots, cutoff));
             PricingCatalog::load_cached()
         });

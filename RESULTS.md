@@ -1,6 +1,6 @@
 # Benchmark & Hillclimb Results
 
-- **Updated**: `2026-12-23T19:55:54.585177+00:00`
+- **Updated**: `2026-12-23T20:04:53.201007+00:00`
 - **Score formula** (lower is better, scale-invariant geomean): `sqrt(cold_1y_ms * warm_1y_ascii_ms)`
 
 ## Scoreboard
@@ -14,7 +14,7 @@
 
 | Target | Rounds Run | Kept | API-eq Spend | LLM Time | Build Time | Bench Time | Total Tokens |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `rust` | 16 | 7 | $20.53 | 6182.2s | 1.0s | 144.9s | 12,342,822 |
+| `rust` | 17 | 8 | $22.40 | 6712.9s | 1.0s | 152.6s | 13,696,531 |
 
 ## Rust Hillclimb Rounds
 
@@ -36,3 +36,4 @@
 | 14 | KEEP | 94.54 | 463.3 ms | 19.3 ms | 14.1 M | $1.65 | $17.03 | Cache an ordered daily activity index across all six harnesses, bypassing event replay on warm startup while retaining real leaf-file, database, WAL, timezone, and pricing validation. |
 | 15 | KEEP | 81.57 | 463.7 ms | 14.3 ms | 14.8 M | $2.00 | $19.03 | Parallelized directory traversal and leaf-file stat validation within Pi, OMP, Claude, and Antigravity while preserving deterministic discovery order and duplicate precedence. |
 | 16 | KEEP | 77.65 | 481.4 ms | 12.5 ms | 14.0 M | $1.50 | $20.53 | Overlapped cached range aggregation with real leaf-file validation, discarding prepared reports whenever validation fails. |
+| 17 | KEEP | 68.51 | 471.5 ms | 9.9 ms | 14.5 M | $1.87 | $22.40 | Cache validated directory listings for Pi, OMP, and Claude while retaining real stat checks on every candidate leaf file. |

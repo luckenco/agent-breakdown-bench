@@ -5,9 +5,8 @@ mod json;
 pub mod opencode;
 pub mod pi;
 
-use crate::cache::{DbStamp, FileStamp};
+use crate::cache::{CacheFormat, DbStamp, FileStamp};
 use crate::model::{day_key_from_epoch_ms, DayKey};
-use rayon::iter::walk_tree_prefix;
 use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -79,52 +78,133 @@ pub struct ScanStatus {
     pub failed: bool,
 }
 
-// Variant order puts all parent files before any of the subdirectories.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum SessionPath {
-    File(PathBuf),
-    Dir(PathBuf),
+const SESSION_LISTING: CacheFormat = CacheFormat {
+    magic: *b"ABDIR001",
+    version: 1,
+};
+
+// A listing describes membership only. Never use a directory stamp as a
+// substitute for the metadata of any file in it.
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+enum DirectoryStamp {
+    Missing,
+    Present {
+        device: u64,
+        inode: u64,
+        mtime: (i64, i64),
+        ctime: (i64, i64),
+    },
 }
 
-fn session_children(node: &SessionPath) -> Vec<SessionPath> {
+#[cfg(unix)]
+fn directory_stamp(path: &Path) -> Option<DirectoryStamp> {
+    use std::os::unix::fs::MetadataExt;
+    match fs::metadata(path) {
+        Ok(m) if m.is_dir() => Some(DirectoryStamp::Present {
+            device: m.dev(),
+            inode: m.ino(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(DirectoryStamp::Missing),
+        _ => None,
+    }
+}
+
+// Without a change timestamp, re-enumerate rather than trust mtime alone.
+#[cfg(not(unix))]
+fn directory_stamp(_: &Path) -> Option<DirectoryStamp> {
+    None
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SessionDirectory {
+    path: PathBuf,
+    stamp: Option<DirectoryStamp>,
+    files: Vec<String>,
+}
+
+fn list_tree(path: PathBuf) -> Vec<SessionDirectory> {
+    // Stamp before enumeration: a concurrent membership change must cause a
+    // fresh walk next time. Never persist an incomplete directory read.
+    let mut stamp = directory_stamp(&path);
+    let mut files = Vec::new();
     let mut children = Vec::new();
-    let SessionPath::Dir(dir) = node else {
-        return children;
-    };
-    let Ok(entries) = fs::read_dir(dir) else {
-        return children;
-    };
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_dir() {
-            children.push(SessionPath::Dir(entry.path()));
-        } else if ft.is_file() {
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                if name.ends_with(".jsonl") || name.ends_with(".jsonl.zst") {
-                    children.push(SessionPath::File(path));
+    match fs::read_dir(&path) {
+        Ok(entries) => {
+            if stamp == Some(DirectoryStamp::Missing) {
+                stamp = None;
+            }
+            for entry in entries {
+                let Ok((ft, entry)) = entry.and_then(|e| Ok((e.file_type()?, e))) else {
+                    stamp = None;
+                    continue;
+                };
+                if ft.is_dir() {
+                    children.push(entry.path());
+                } else if ft.is_file() {
+                    if let Ok(name) = entry.file_name().into_string() {
+                        if name.ends_with(".jsonl") || name.ends_with(".jsonl.zst") {
+                            files.push(name);
+                        }
+                    }
                 }
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            && stamp == Some(DirectoryStamp::Missing) => {}
+        Err(_) => stamp = None,
     }
-    children.sort_unstable();
-    children
+    files.sort_unstable();
+    let mut dirs = vec![SessionDirectory { path, stamp, files }];
+    if !children.is_empty() {
+        children.sort_unstable();
+        dirs.par_extend(children.into_par_iter().flat_map(list_tree));
+    }
+    dirs
 }
 
-/// Walk and stat in parallel, but choose the first eligible copy of each
-/// session only after collecting in root priority and depth-first order.
-pub fn session_files(roots: &[PathBuf], start_cutoff_day: DayKey) -> Vec<WalkedFile> {
-    let mut files: Vec<_> = roots
-        .par_iter()
-        .flat_map(|root| walk_tree_prefix(SessionPath::Dir(root.clone()), session_children))
-        .filter_map(|node| {
-            let SessionPath::File(path) = node else {
-                return None;
-            };
-            let file = WalkedFile::stat(path)?;
-            (stamp_day_key(file.stamp)? >= start_cutoff_day).then_some(file)
+fn session_listing(roots: &[PathBuf], cache: Option<&Path>) -> Vec<Vec<SessionDirectory>> {
+    if let Some(trees) = cache.and_then(|p| SESSION_LISTING.read::<Vec<Vec<SessionDirectory>>>(p)) {
+        // Include absent roots and empty directories so new sessions cannot
+        // hide behind an unchanged parent or a different HOME.
+        if trees.len() == roots.len()
+            && trees.iter().zip(roots).all(|(tree, root)| {
+                tree.first().is_some_and(|dir| dir.path == *root)
+            })
+            && trees.par_iter().flatten().all(|dir| {
+                dir.stamp.is_some() && directory_stamp(&dir.path) == dir.stamp
+            })
+        {
+            return trees;
+        }
+    }
+
+    let trees: Vec<_> = roots.par_iter().cloned().map(list_tree).collect();
+    if let Some(path) = cache {
+        if trees.iter().flatten().all(|dir| dir.stamp.is_some()) {
+            let _ = SESSION_LISTING.write(path, &trees);
+        }
+    }
+    trees
+}
+
+/// Stat every candidate before applying the date cutoff or duplicate
+/// precedence, even on a listing hit. Keep parent files ahead of child trees.
+pub fn session_files(
+    roots: &[PathBuf],
+    start_cutoff_day: DayKey,
+    cache: Option<&Path>,
+) -> Vec<WalkedFile> {
+    let trees = session_listing(roots, cache);
+    let mut files: Vec<_> = trees
+        .into_par_iter()
+        .flatten()
+        .flat_map(|dir| {
+            dir.files.into_par_iter().filter_map(move |name| {
+                let file = WalkedFile::stat(dir.path.join(name))?;
+                (stamp_day_key(file.stamp)? >= start_cutoff_day).then_some(file)
+            })
         })
         .collect();
     let mut seen_stems = HashSet::with_capacity(files.len());

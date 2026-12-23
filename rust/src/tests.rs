@@ -141,7 +141,7 @@ fn pi_nullish_fallback_unicode_escape_and_identity_replay() {
     let pricing = PricingCatalog::load();
     let mut cache = HashMap::new();
     // Cold parse
-    let files = || session_files(std::slice::from_ref(&dir), cutoff);
+    let files = || session_files(std::slice::from_ref(&dir), cutoff, None);
     let (sessions_cold, dirty1) = pi::parse_pi_family(Harness::Pi, &files(), &pricing, &mut cache);
     assert!(dirty1.dirty && !dirty1.failed);
     let total_tok_cold: u64 = sessions_cold.iter().flat_map(|s| s.activity_by_day.values()).map(|a| a.tokens).sum();
@@ -175,7 +175,7 @@ fn omp_discovery_preserves_root_and_parent_precedence_after_deletions() {
     let mut cache = HashMap::new();
     let pricing = PricingCatalog::load();
     let mut scan = || {
-        let files = session_files(&roots, 0);
+        let files = session_files(&roots, 0, Some(&dir.join("dirs.bin")));
         let (sessions, _) = pi::parse_pi_family(Harness::Omp, &files, &pricing, &mut cache);
         sessions.iter().flat_map(|s| s.activity_by_day.values()).map(|a| a.tokens).sum::<u64>()
     };
@@ -187,6 +187,39 @@ fn omp_discovery_preserves_root_and_parent_precedence_after_deletions() {
     assert_eq!(scan(), 30);
     fs::remove_file(trace).unwrap();
     assert_eq!(scan(), 0);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cached_listing_tracks_empty_subtrees_new_roots_and_previously_old_files() {
+    let dir = temp_dir("session-listing");
+    let roots = [dir.join("local"), dir.join("traces")];
+    let nested = roots[1].join("project/empty");
+    fs::create_dir_all(&nested).unwrap();
+    let cache = dir.join("listing.bin");
+    let scan = || {
+        session_files(&roots, 20000101, Some(&cache))
+            .into_iter()
+            .map(|file| file.path)
+            .collect::<Vec<_>>()
+    };
+    let old = roots[1].join("old.jsonl");
+    fs::write(&old, b"{}").unwrap();
+    filetime_set(&old, SystemTime::UNIX_EPOCH);
+    assert!(scan().is_empty());
+
+    // Only the leaf changes, not its parent. It must re-enter the selection.
+    filetime_set(&old, SystemTime::now());
+    assert_eq!(scan(), [old.as_path()]);
+    let new = nested.join("child/new.jsonl");
+    fs::create_dir(new.parent().unwrap()).unwrap();
+    fs::write(&new, b"{}").unwrap();
+    assert_eq!(scan(), [old.as_path(), new.as_path()]);
+
+    fs::create_dir(&roots[0]).unwrap();
+    let local = roots[0].join("new.jsonl");
+    fs::write(&local, b"{}").unwrap();
+    assert_eq!(scan(), [local, old]);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -207,7 +240,7 @@ fn session_walk_orders_siblings_and_prefers_first_eligible_stem() {
         fs::write(dir.join(name), b"").unwrap();
     }
     filetime_set(&dir.join("a/old.jsonl"), SystemTime::UNIX_EPOCH);
-    let files = session_files(std::slice::from_ref(&dir), 20000101);
+    let files = session_files(std::slice::from_ref(&dir), 20000101, None);
     let paths: Vec<_> = files
         .iter()
         .map(|f| f.path.strip_prefix(&dir).unwrap())
@@ -235,7 +268,7 @@ fn pi_subagent_children_not_dropped_by_parent_hash() {
 
     let pricing = PricingCatalog::load();
     let mut cache = HashMap::new();
-    let files = session_files(std::slice::from_ref(&dir), cutoff);
+    let files = session_files(std::slice::from_ref(&dir), cutoff, None);
     let (sessions, _) = pi::parse_pi_family(Harness::Pi, &files, &pricing, &mut cache);
     let act = sessions[0].activity_by_day.values().next().unwrap();
     assert_eq!(act.messages, 3); // 1 parent + 2 child messages
@@ -248,7 +281,8 @@ fn pi_subagent_children_not_dropped_by_parent_hash() {
 #[test]
 fn claude_projected_content_and_nested_leaf_changes() {
     let dir = temp_dir("claude-projection");
-    let nested = dir.join("project/subagents");
+    let roots = [dir.join("sessions")];
+    let nested = roots[0].join("project/subagents");
     fs::create_dir_all(&nested).unwrap();
     let path = nested.join("agent.jsonl");
     let body = [
@@ -266,7 +300,7 @@ fn claude_projected_content_and_nested_leaf_changes() {
     let pricing = PricingCatalog::load();
     let mut cache = HashMap::new();
     let mut scan = || {
-        let files = session_files(std::slice::from_ref(&dir), 0);
+        let files = session_files(&roots, 0, Some(&dir.join("dirs.bin")));
         let (sessions, _) = claude::parse_claude(&files, &pricing, &mut cache);
         sessions.iter().flat_map(|s| s.activity_by_day.values()).fold(
             (0, 0), |(msgs, tokens), a| (msgs + a.messages, tokens + a.tokens),
@@ -366,7 +400,7 @@ fn unreadable_or_corrupt_zst_evicts_stale_cache_and_is_not_cached() {
 
     let pricing = PricingCatalog::load();
     let mut cache = HashMap::new();
-    let files = || session_files(std::slice::from_ref(&dir), cutoff);
+    let files = || session_files(std::slice::from_ref(&dir), cutoff, None);
     let (s1, d1) = pi::parse_pi_family(Harness::Pi, &files(), &pricing, &mut cache);
     assert!(d1.dirty && !d1.failed);
     assert_eq!(s1[0].activity_by_day.values().map(|a| a.tokens).sum::<u64>(), 300);

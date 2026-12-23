@@ -36,7 +36,7 @@ fn load_report(
     let start_cutoff_day = day_key_from_date(today - Duration::days(MAX_RANGE_DAYS - 1));
     let prepare = |activity| Report::new(activity, today, harness_filter, group_mode);
     let report = if let Some(dir) = sessions_dir {
-        let files = session_files(std::slice::from_ref(dir), start_cutoff_day);
+        let files = session_files(std::slice::from_ref(dir), start_cutoff_day, None);
         let (sessions, _) =
             pi::parse_pi_family(Harness::Pi, &files, &PricingCatalog::load(), &mut HashMap::new());
         prepare(ActivityIndex::from_sessions(&sessions))
