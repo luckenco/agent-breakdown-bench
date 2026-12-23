@@ -29,6 +29,16 @@ pub struct CachedRollout {
     pub split: Option<CodexTokenSplit>
 }
 
+/// Kept together so the rollout worker can borrow the previous snapshot while
+/// the caller refreshes other harnesses. Field order preserves the v7 encoding.
+@derive(bind.Pack)
+pub struct CodexSnapshot {
+    pub deps: Vec<CachedFileKey> = []
+    pub cutoff: Option<i64> = .None
+    pub rollouts: Vec<CachedRollout> = []
+    pub sessions: Vec<SessionData> = []
+}
+
 @derive(bind.Pack)
 pub struct CacheIndex {
     pub tz_sig: str
@@ -36,10 +46,7 @@ pub struct CacheIndex {
     pub session_files: Map<str, CachedSessionFile>
     pub claude_deps: Vec<CachedFileKey>
     pub claude_sessions: Vec<SessionData>
-    pub codex_deps: Vec<CachedFileKey>
-    pub codex_cutoff: Option<i64>
-    pub codex_rollouts: Vec<CachedRollout>
-    pub codex_sessions: Vec<SessionData>
+    pub codex: CodexSnapshot
     pub opencode_deps: Vec<CachedFileKey>
     pub opencode_sessions: Vec<SessionData>
     pub pi_deps: Vec<CachedFileKey>
@@ -56,10 +63,7 @@ pub fn empty_cache_index(tz_sig: str, pricing_sig: str) -> CacheIndex {
         session_files: Map.new(),
         claude_deps: [],
         claude_sessions: [],
-        codex_deps: [],
-        codex_cutoff: .None,
-        codex_rollouts: [],
-        codex_sessions: [],
+        codex: CodexSnapshot {},
         opencode_deps: [],
         opencode_sessions: [],
         pi_deps: [],

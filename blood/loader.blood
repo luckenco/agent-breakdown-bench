@@ -196,7 +196,7 @@ priv struct PriorSplit {
 priv fn load_rollout(
     home: str,
     th: CodexThreadRec,
-    prior: Map<str, PriorSplit>,
+    prior: Map<[u8], PriorSplit>,
 ) -> (bool, Option<CachedRollout>) needs { std.sys.Fs } {
     if th.tokens_used == 0 || th.rollout_path.is_empty() { return (true, .None) }
     let source = th.rollout_path
@@ -204,7 +204,7 @@ priv fn load_rollout(
     if !ok { return (false, .None) }
     let split: Option<CodexTokenSplit> = .None
     if file is .Some(fe) {
-        if prior.get_view_str(fe.path) is .Some(old)
+        if prior.get_view(fe.path) is .Some(old)
             && old.mtime_ns == fe.mtime_ns && old.size == fe.size {
             split = old.split
         } else {
@@ -216,13 +216,14 @@ priv fn load_rollout(
     (true, .Some(CachedRollout { source: source.clone(), file, split }))
 }
 
+/// A hit leaves the borrowed snapshot intact. Only a miss returns a replacement.
 priv fn refresh_codex_snapshot(
     home: str,
     tz: time.TimeZone,
     pricing: PricingCatalog,
     start_cutoff_day: i64,
-    mut cache: CacheIndex,
-) -> Option<Vec<SessionData>> needs { std.sys.Fs, std.tasks.Tasks } {
+    previous: CodexSnapshot,
+) -> Option<CodexSnapshot> needs { std.sys.Fs, std.tasks.Tasks } {
     let traces = std.path.join(home, "traces")
     let watch: [str; 7] = [
         "${home}/.codex/state_5.sqlite",
@@ -234,17 +235,17 @@ priv fn refresh_codex_snapshot(
         "${traces}/codex/history.jsonl.zst",
     ]
     let (stat_ok, deps) = stat_file_keys(watch)
-    if stat_ok && cache.codex_cutoff is .Some(day) && day == start_cutoff_day
-        && file_keys_match(deps.view_of(), cache.codex_deps.view_of())
-        && codex_rollouts_match(home, cache.codex_rollouts.view_of()) {
+    if stat_ok && previous.cutoff is .Some(day) && day == start_cutoff_day
+        && file_keys_match(deps.view_of(), previous.deps.view_of())
+        && codex_rollouts_match(home, previous.rollouts.view_of()) {
         return .None
     }
 
-    let old_rollouts = std.mem.replace(mut cache.codex_rollouts, [])
-    let prior: Map<str, PriorSplit> = Map.with_capacity(old_rollouts.len())
-    for item in move old_rollouts {
-        if move item.file is .Some(fe) {
-            prior.insert(fe.path, PriorSplit { mtime_ns: fe.mtime_ns, size: fe.size, split: item.split })
+    let prior: Map<[u8], PriorSplit> = Map.with_capacity(previous.rollouts.len())
+    for item in previous.rollouts {
+        if item.file is .Some(fe) {
+            let path: [u8] = fe.path
+            prior.insert(path, PriorSplit { mtime_ns: fe.mtime_ns, size: fe.size, split: item.split })
         }
     }
     let (db_ok, threads) = read_codex_sqlite_threads(home)
@@ -274,19 +275,12 @@ priv fn refresh_codex_snapshot(
         if move session is .Some(s) { sessions.push(s) }
     }
 
-    // Partial results may contribute good individual splits, never a snapshot hit.
-    cache.codex_rollouts = move rollouts
-    cache.dirty = true
-    if !complete {
-        cache.codex_cutoff = .None
-        cache.codex_deps = []
-        cache.codex_sessions = []
-        return .Some(move sessions)
-    }
-    cache.codex_cutoff = .Some(start_cutoff_day)
-    cache.codex_deps = move deps
-    cache.codex_sessions = move sessions
-    .None
+    .Some(CodexSnapshot {
+        cutoff: if complete { .Some(start_cutoff_day) } else { .None },
+        deps: if complete { move deps } else { [] },
+        rollouts: move rollouts,
+        sessions: move sessions,
+    })
 }
 
 priv fn refresh_opencode_snapshot(
@@ -357,7 +351,12 @@ pub fn load_all_sessions(
         } else {
             load_cache_index(cpath, loaded_tz.sig, pricing_sig)
         }
-        let partial_codex = refresh_codex_snapshot(home, tz, pricing, start_cutoff_day, mut cache)
+        // Let the other parsers use the pool during Codex DB/history reads and
+        // while the last large rollout streams finish. No shared cache writes.
+        let previous_codex = std.mem.replace(mut cache.codex, CodexSnapshot {})
+        let codex_job = fork {
+            refresh_codex_snapshot(home, tz, pricing, start_cutoff_day, previous_codex)
+        }
 
         let partial_pi = refresh_snapshot(
             std.tasks.Task.join_ok(move pi_walk), mut cache.pi_deps, mut cache.pi_sessions, mut cache.dirty,
@@ -372,11 +371,22 @@ pub fn load_all_sessions(
         ) { files => parse_claude_files(files, tz, pricing) }
         let partial_oc = refresh_opencode_snapshot(home, tz, pricing, start_cutoff_day, mut cache)
 
+        let update = std.tasks.Task.join_ok(move codex_job)
+        if move update is .Some(snapshot) {
+            cache.codex = move snapshot
+            cache.dirty = true
+        } else {
+            cache.codex = move previous_codex
+        }
+        // Incomplete reads may contribute individual splits, never cached sessions.
+        let partial_codex: Option<Vec<SessionData>> = if cache.codex.cutoff is .None {
+            .Some(std.mem.replace(mut cache.codex.sessions, []))
+        } else { .None }
         if !no_cache {
             save_cache_index(cpath, cache)
         }
         let pi = partial_pi.unwrap_or(move cache.pi_sessions)
-        let codex = partial_codex.unwrap_or(move cache.codex_sessions)
+        let codex = partial_codex.unwrap_or(move cache.codex.sessions)
         let claude = partial_claude.unwrap_or(move cache.claude_sessions)
         let omp = partial_omp.unwrap_or(move cache.omp_sessions)
         let opencode = partial_oc.unwrap_or(move cache.opencode_sessions)
