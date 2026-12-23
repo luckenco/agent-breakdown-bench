@@ -309,12 +309,20 @@ priv fn opt_or(a: Option<str>, b: Option<str>) -> Option<str> {
     b.clone()
 }
 
-/// Per-entry activity record extracted from one line of a Pi/OMP file, preserving `ident`
-/// so cross-file deduplication (`seenEntries` in JS) can run after parallel per-file parsing.
-pub struct PiEntryEvent {
-    pub ident: Option<str> = .None
-    pub metrics: Vec<(i64, str, u64, u64, f64)> = []
-    pub models: Vec<str> = []
+/// A keyed line owns [start, end) in its file's activity buffer. Even an empty
+/// span claims its identity; a subagent span includes all children and residuals.
+pub struct PiEntrySpan {
+    pub key_end: u64
+    pub start: u64
+    pub end: u64
+}
+
+pub struct PiActivity {
+    pub model: str
+    pub day_num: Option<i64>
+    pub messages: u64
+    pub tokens: u64
+    pub cost: f64
 }
 
 pub struct PiParsedFile {
@@ -322,14 +330,26 @@ pub struct PiParsedFile {
     pub harness: str = ""
     pub start_day_num: i64 = 0
     pub model_change_models: Vec<str> = []
-    pub events: Vec<PiEntryEvent> = []
+    pub entry_keys: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub keyed_entries: Vec<PiEntrySpan> = []
+    pub activity: Vec<PiActivity> = []
 }
 
-priv fn push_unique_str(mut xs: Vec<str>, s: str) {
-    for i in 0..xs.len() {
-        if xs[i] == s { return }
+priv fn push_pi_activity(
+    mut activity: Vec<PiActivity>,
+    tz: time.TimeZone,
+    ms: Option<i64>,
+    move model: str,
+    messages: u64,
+    tokens: u64,
+    cost: f64,
+) {
+    // An undated message still contributes to the session's models, not its days.
+    let day_num: Option<i64> = match ms {
+        .Some(t) => .Some(ms_to_local_day_num(tz, t))
+        .None => .None
     }
-    xs.push(s.clone())
+    activity.push(PiActivity { model, day_num, messages, tokens, cost })
 }
 
 priv fn record_pi_usage_ev(
@@ -341,10 +361,10 @@ priv fn record_pi_usage_ev(
     started_ms: Option<i64>,
     tz: time.TimeZone,
     pricing: PricingCatalog,
-    mut ev: PiEntryEvent,
-) -> (u64, f64) {
+    mut activity: Vec<PiActivity>,
+) {
     let u = effective_usage(f)
-    if !u.has_usage { return (0, 0.0) }
+    if !u.has_usage { return }
     let prov = effective_provider(f)
     let mdl = opt_or(effective_model(f), effective_model_id(f))
     let mk = match model_key_from_parts(prov, mdl) {
@@ -354,15 +374,10 @@ priv fn record_pi_usage_ev(
             .None => "${harness}/unknown"
         }
     }
-    push_unique_str(mut ev.models, mk)
     let tok = pi_usage_tokens(u)
     let cost = pi_usage_cost(pricing, u, mk)
     let eff_ms = effective_entry_ms(f, if fallback_ms is .Some(_) { fallback_ms } else { started_ms })
-    if eff_ms is .Some(ms) {
-        let day_num = ms_to_local_day_num(tz, ms)
-        ev.metrics.push((day_num, mk, 0, tok, cost))
-    }
-    (tok, cost)
+    push_pi_activity(mut activity, tz, eff_ms, move mk, 0, tok, cost)
 }
 
 priv fn record_pi_message_ev(
@@ -375,8 +390,8 @@ priv fn record_pi_message_ev(
     started_ms: Option<i64>,
     tz: time.TimeZone,
     pricing: PricingCatalog,
-    mut ev: PiEntryEvent,
-) -> (u64, f64) {
+    mut activity: Vec<PiActivity>,
+) {
     let prov = effective_provider(f)
     let mk1 = model_key_from_parts(prov, effective_model(f))
     let mk2 = model_key_from_parts(prov, effective_model_id(f))
@@ -387,16 +402,11 @@ priv fn record_pi_message_ev(
             .None => "${harness}/unknown"
         }
     }
-    push_unique_str(mut ev.models, mk)
     let u = effective_usage(f)
     let tok: u64 = if include_usage { pi_usage_tokens(u) } else { 0 }
     let cost: f64 = if include_usage { pi_usage_cost(pricing, u, mk) } else { 0.0 }
     let eff_ms = effective_entry_ms(f, if fallback_ms is .Some(_) { fallback_ms } else { started_ms })
-    if eff_ms is .Some(ms) {
-        let day_num = ms_to_local_day_num(tz, ms)
-        ev.metrics.push((day_num, mk, 1, tok, cost))
-    }
-    (tok, cost)
+    push_pi_activity(mut activity, tz, eff_ms, move mk, 1, tok, cost)
 }
 
 priv fn process_pi_line(
@@ -406,8 +416,7 @@ priv fn process_pi_line(
     pricing: PricingCatalog,
     mut started_ms: Option<i64>,
     mut current_model: Option<str>,
-    mut model_change_models: Vec<str>,
-    mut events: Vec<PiEntryEvent>,
+    mut file: PiParsedFile,
 ) {
     let obj = std.json.Cursor.new(line)
     let .Some(f) = parse_pi_obj_fields(obj, tz) else { return }
@@ -420,29 +429,44 @@ priv fn process_pi_line(
     if f.entry_type is .Some(t) && t == "model_change" {
         if model_key_from_parts(f.provider, f.model_id) is .Some(mk) {
             current_model = .Some(mk.clone())
-            push_unique_str(mut model_change_models, mk)
+            session_add_model_used(mut file.model_change_models, mk)
         }
         return
     }
 
-    let ident: Option<str> = if f.id_str is .Some(id) && f.ts_str is .Some(ts) {
-        .Some("${harness}:${id}/${ts}")
-    } else {
-        .None
+    let start = file.activity.len()
+    record_pi_entry(obj, f, harness, current_model, started_ms, tz, pricing, mut file.activity)
+    if f.id_str is .Some(id) && f.ts_str is .Some(ts) {
+        // Store the exact dedup key in the file buffer, not a heap string per line.
+        file.entry_keys.push_str(harness)
+        file.entry_keys.push_byte(':')
+        file.entry_keys.push_str(id)
+        file.entry_keys.push_byte('/')
+        file.entry_keys.push_str(ts)
+        file.keyed_entries.push(PiEntrySpan {
+            key_end: file.entry_keys.len(),
+            start,
+            end: file.activity.len(),
+        })
     }
+}
 
-    let ev = PiEntryEvent { ident }
+priv fn record_pi_entry(
+    obj: std.json.Cursor,
+    f: PiObjFields,
+    harness: str,
+    current_model: Option<str>,
+    started_ms: Option<i64>,
+    tz: time.TimeZone,
+    pricing: PricingCatalog,
+    mut activity: Vec<PiActivity>,
+) {
     let is_msg_type = match f.entry_type {
         .Some(t) => t == "message"
         .None => false
     }
     if !is_msg_type {
-        let _ = record_pi_usage_ev(
-            f, harness, .None, current_model, .None, started_ms, tz, pricing, mut ev,
-        )
-        if !ev.models.is_empty() || !ev.metrics.is_empty() || ev.ident is .Some(_) {
-            events.push(move ev)
-        }
+        record_pi_usage_ev(f, harness, .None, current_model, .None, started_ms, tz, pricing, mut activity)
         return
     }
 
@@ -450,17 +474,10 @@ priv fn process_pi_line(
         && (match f.msg_role { .Some(r) => r == "toolResult", .None => false })
         && (match f.msg_tool_name { .Some(tn) => tn == "subagent", .None => false })
 
-    if !is_subagent {
-        let _ = record_pi_message_ev(
-            f, harness, .None, current_model, true, .None, started_ms, tz, pricing, mut ev,
-        )
-        events.push(move ev)
-        return
-    }
-
-    let _ = record_pi_message_ev(
-        f, harness, .None, current_model, false, .None, started_ms, tz, pricing, mut ev,
+    record_pi_message_ev(
+        f, harness, .None, current_model, !is_subagent, .None, started_ms, tz, pricing, mut activity,
     )
+    if !is_subagent { return }
     let fallback_ms = effective_entry_ms(f, started_ms)
     let child_tokens: u64 = 0
     let child_cost: f64 = 0.0
@@ -496,9 +513,9 @@ priv fn process_pi_line(
                                 let marr = chf.value
                                 while (marr.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(cm_c) {
                                     let .Some(cmf) = parse_pi_obj_fields(cm_c, tz) else { continue }
-                                    let _ = record_pi_message_ev(
+                                    record_pi_message_ev(
                                         cmf, harness, .Some(cmk.clone()), current_model, true,
-                                        fallback_ms, started_ms, tz, pricing, mut ev,
+                                        fallback_ms, started_ms, tz, pricing, mut activity,
                                     )
                                     let cu = effective_usage(cmf)
                                     detailed_tok = sat_add_u64(detailed_tok, pi_usage_tokens(cu))
@@ -511,9 +528,9 @@ priv fn process_pi_line(
                                 let uarr = chf.value
                                 while (uarr.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(cu_c) {
                                     let .Some(cuf) = parse_pi_obj_fields(cu_c, tz) else { continue }
-                                    let _ = record_pi_usage_ev(
+                                    record_pi_usage_ev(
                                         cuf, harness, .Some(cmk.clone()), current_model,
-                                        fallback_ms, started_ms, tz, pricing, mut ev,
+                                        fallback_ms, started_ms, tz, pricing, mut activity,
                                     )
                                     let cu = effective_usage(cuf)
                                     detailed_tok = sat_add_u64(detailed_tok, pi_usage_tokens(cu))
@@ -529,12 +546,8 @@ priv fn process_pi_line(
                     let miss_tok: u64 = if cu_tok > detailed_tok { cu_tok - detailed_tok } else { 0 }
                     let miss_cost: f64 = if cu_cost > detailed_cost { cu_cost - detailed_cost } else { 0.0 }
                     if miss_tok > 0 || miss_cost > 1e-12 {
-                        push_unique_str(mut ev.models, cmk)
                         let c_ms = effective_entry_ms(cf, if fallback_ms is .Some(_) { fallback_ms } else { started_ms })
-                        if c_ms is .Some(ms) {
-                            let dnum = ms_to_local_day_num(tz, ms)
-                            ev.metrics.push((dnum, cmk, 0, miss_tok, miss_cost))
-                        }
+                        push_pi_activity(mut activity, tz, c_ms, move cmk, 0, miss_tok, miss_cost)
                     }
                     child_tokens = sat_add_u64(child_tokens, sat_add_u64(detailed_tok, miss_tok))
                     child_cost = add_finite_cost(child_cost, add_finite_cost(detailed_cost, miss_cost))
@@ -550,14 +563,9 @@ priv fn process_pi_line(
     let miss_tok: u64 = if agg_tok > child_tokens { agg_tok - child_tokens } else { 0 }
     let miss_cost: f64 = if agg_cost > child_cost { agg_cost - child_cost } else { 0.0 }
     if miss_tok > 0 || miss_cost > 1e-12 {
-        push_unique_str(mut ev.models, "subagent/unknown")
         let a_ms = effective_entry_ms(f, started_ms)
-        if a_ms is .Some(ms) {
-            let dnum = ms_to_local_day_num(tz, ms)
-            ev.metrics.push((dnum, "subagent/unknown", 0, miss_tok, miss_cost))
-        }
+        push_pi_activity(mut activity, tz, a_ms, "subagent/unknown", 0, miss_tok, miss_cost)
     }
-    events.push(move ev)
 }
 
 /// Stream-parse one Pi/OMP file into `(ok, PiParsedFile)` with bounded memory and entry identities intact.
@@ -570,33 +578,17 @@ pub fn parse_pi_file_events(
 ) -> (bool, PiParsedFile) needs { std.sys.Fs } {
     let started_ms: Option<i64> = parse_pi_filename_ms(path_basename(file_path))
     let current_model: Option<str> = .None
-    let model_change_models: Vec<str> = []
-    let events: Vec<PiEntryEvent> = []
+    let file = PiParsedFile { harness: harness.clone() }
 
     let ok = for_each_line_file(file_path) { line =>
         process_pi_line(
             line, harness, tz, pricing,
-            mut started_ms, mut current_model, mut model_change_models, mut events,
+            mut started_ms, mut current_model, mut file,
         )
     }
     if !ok { return (false, PiParsedFile {}) }
 
-    let .Some(s_ms) = started_ms else {
-        return (true, PiParsedFile {
-            valid: false,
-            harness: harness.clone(),
-            start_day_num: 0,
-            model_change_models: [],
-            events: move events,
-        })
-    }
-    (true, PiParsedFile {
-        valid: true,
-        harness: harness.clone(),
-        start_day_num: ms_to_local_day_num(tz, s_ms),
-        model_change_models: move model_change_models,
-        events: move events,
-    })
+    (true, finalize_pi_file(move file, started_ms, tz))
 }
 
 pub fn parse_pi_bytes_events(
@@ -608,57 +600,70 @@ pub fn parse_pi_bytes_events(
 ) -> PiParsedFile {
     let started_ms: Option<i64> = parse_pi_filename_ms(basename)
     let current_model: Option<str> = .None
-    let model_change_models: Vec<str> = []
-    let events: Vec<PiEntryEvent> = []
+    let file = PiParsedFile { harness: harness.clone() }
 
     let pos: u64 = 0
     while next_nonempty_line(data, mut pos) is .Some(span) {
         process_pi_line(
             data[span.start..span.end], harness, tz, pricing,
-            mut started_ms, mut current_model, mut model_change_models, mut events,
+            mut started_ms, mut current_model, mut file,
         )
     }
 
-    let .Some(s_ms) = started_ms else {
-        return PiParsedFile {
-            valid: false,
-            harness: harness.clone(),
-            start_day_num: 0,
-            model_change_models: [],
-            events: move events,
-        }
+    finalize_pi_file(move file, started_ms, tz)
+}
+
+priv fn finalize_pi_file(move file: PiParsedFile, started_ms: Option<i64>, tz: time.TimeZone) -> PiParsedFile {
+    if started_ms is .Some(ms) {
+        file.valid = true
+        file.start_day_num = ms_to_local_day_num(tz, ms)
     }
-    PiParsedFile {
-        valid: true,
-        harness: harness.clone(),
-        start_day_num: ms_to_local_day_num(tz, s_ms),
-        model_change_models: move model_change_models,
-        events: move events,
+    file
+}
+
+priv fn apply_pi_activity(activity: [PiActivity], mut models: Vec<str>, mut days: Vec<DayActivity>) {
+    for a in activity {
+        session_add_model_used(mut models, a.model)
+        if a.day_num is .Some(day) {
+            session_add_activity(mut days, day, a.model, a.messages, a.tokens, a.cost)
+        }
     }
 }
 
 /// Merge parsed Pi/OMP files in order with exact cross-file `seen_entries` deduplication.
 pub fn merge_pi_parsed_files(move files: Vec<PiParsedFile>) -> Vec<SessionData> {
-    let seen_entries: Set<str> = Set.new()
+    // Keep only the key buffers alive across files. The set borrows exact byte
+    // slices from them while each file's activity can be released after merging.
+    let keys: Vec<std.bytes.Bytes> = Vec.with_capacity(files.len())
+    let count: u64 = 0
+    for i in 0..files.len() {
+        count += files[i].keyed_entries.len()
+        keys.push(std.mem.replace(mut files[i].entry_keys, std.bytes.Bytes.new()))
+    }
+    let seen_entries: Set<[u8]> = Set.with_capacity(count)
     let out: Vec<SessionData> = Vec.with_capacity(files.len())
 
+    let index: u64 = 0
     for file in move files {
+        let bytes = keys[index].view_of()
+        index += 1
         let models_used = move file.model_change_models
         let days: Vec<DayActivity> = []
-        for ev in move file.events {
-            if move ev.ident is .Some(ident) {
-                if !seen_entries.insert(ident) { continue }
-            }
-            if !file.valid { continue }
-            for model in ev.models {
-                session_add_model_used(mut models_used, model)
-            }
-            for metric in move ev.metrics {
-                let (dnum, mk, msg_d, tok_d, cost_d) = move metric
-                session_add_activity(mut days, dnum, mk, msg_d, tok_d, cost_d)
+        // Only duplicates interrupt the contiguous run of accepted activity.
+        // Undated files still reserve their identities before later files.
+        let activity = file.activity.view_of()
+        let start: u64 = 0
+        let key_start: u64 = 0
+        for span in file.keyed_entries {
+            let ident = bytes[key_start..span.key_end]
+            key_start = span.key_end
+            if !seen_entries.insert(ident) && file.valid {
+                apply_pi_activity(activity[start..span.start], mut models_used, mut days)
+                start = span.end
             }
         }
         if !file.valid { continue }
+        apply_pi_activity(activity[start..activity.len], mut models_used, mut days)
         out.push(SessionData {
             harness: move file.harness,
             start_day_num: file.start_day_num,

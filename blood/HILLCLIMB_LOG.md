@@ -11,3 +11,4 @@
 - **R8 KEEP** ($0.88, 165.1s): Aggregate only the requested date range for CLI snapshots while retaining all four ranges for the interactive TUI. | score 93.53->91.33, cold1y 586.4->577.2ms, warm1y 14.9->14.4ms, wRSS 15.1MiB
 - **R9 REVERT** ($1.08, 296.2s): Overlapped cache decoding and Codex leaf-file validation with pricing catalog loading while preserving signature-based invalidation. — score 92.30 vs best 91.33 (<1.5% geomean improvement)
 - **R10 KEEP** ($1.81, 322.9s): Replaced repeated nested Pi/OMP JSON scans with single-pass pull parsing while preserving strict validation and cross-file deduplication. | score 91.33->88.35, cold1y 577.2->542.1ms, warm1y 14.4->14.4ms, wRSS 15.0MiB
+- **R11 KEEP** ($2.37, 527.6s): Flattened Pi/OMP event activity and deduplication keys into per-file buffers, reducing allocations and cold RSS by 70 MB. | score 88.35->86.65, cold1y 542.1->516.3ms, warm1y 14.4->14.5ms, wRSS 15.0MiB

@@ -101,6 +101,35 @@ test "Pi parser handles model_change, subagent residuals, and cross-file entry d
     assert std.f64.abs(sessions[1].days[0].total_cost - 0.50) < 1e-9
 }
 
+test "Pi and OMP skip entire duplicate subagent spans but keep surrounding unkeyed activity" {
+    let tz = time.TimeZone.utc()
+    let cat = build_fallback_pricing()
+    let first = """
+        {"type":"session","timestamp":"2026-12-20T10:00:00Z"}
+        {"type":"other","id":"a","timestamp":"2026-12-20T10:01:00Z"}
+        {"type":"message","id":"b","timestamp":"2026-12-20T10:02:00Z","usage":{"totalTokens":7}}
+        """
+    let second = """
+        {"type":"message","model":"early"}
+        {"type":"session","timestamp":"2026-12-20T10:00:00Z"}
+        {"type":"message","model":"before","usage":{"totalTokens":11}}
+        {"type":"message","id":"a","timestamp":"2026-12-20T10:01:00Z","message":{"role":"toolResult","toolName":"subagent","model":"shell","details":{"results":[{"model":"child","messages":[{"usage":{"totalTokens":100}}],"usage":{"totalTokens":200}}]}}}
+        {"type":"message","id":"b","timestamp":"2026-12-20T10:02:00Z","usage":{"totalTokens":7}}
+        {"type":"message","model":"after","usage":{"totalTokens":13}}
+        """
+    for harness in ["pi", "omp"] {
+        let sessions = merge_pi_parsed_files([
+            parse_pi_bytes_events(harness, "first.jsonl", first, tz, cat),
+            parse_pi_bytes_events(harness, "second.jsonl", second, tz, cat),
+        ])
+        assert sessions.len() == 2 && sessions[0].days[0].tokens == 7
+        let s = sessions[1]
+        assert s.days.len() == 1 && s.days[0].messages == 2 && s.days[0].tokens == 24
+        assert s.models_used.len() == 3 && s.models_used[0] == "early"
+        assert s.models_used[1] == "before" && s.models_used[2] == "after"
+    }
+}
+
 test "Pi and OMP consume nested message fields in order and reject malformed skipped values" {
     let doc = """
         {"type":"session","timestamp":"2026-12-20T10:00:00Z"}
