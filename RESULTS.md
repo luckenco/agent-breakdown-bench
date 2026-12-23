@@ -1,6 +1,6 @@
 # Benchmark & Hillclimb Results
 
-- **Updated**: `2026-12-23T21:23:17.515116+00:00`
+- **Updated**: `2026-12-23T21:31:40.978658+00:00`
 - **Score formula** (lower is better, scale-invariant geomean): `sqrt(cold_1y_ms * warm_1y_ascii_ms)`
 
 ## Scoreboard
@@ -15,7 +15,7 @@
 | Target | Rounds Run | Kept | API-eq Spend | LLM Time | Build Time | Bench Time | Total Tokens |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `rust` | 21 | 8 | $25.00 | 7453.9s | 1.2s | 175.6s | 15,060,149 |
-| `blood` | 12 | 10 | $17.92 | 3781.4s | 0.9s | 117.0s | 14,915,860 |
+| `blood` | 13 | 11 | $20.16 | 4277.4s | 1.0s | 124.2s | 17,275,231 |
 
 ## Rust Hillclimb Rounds
 
@@ -59,3 +59,4 @@
 | 10 | KEEP | 88.35 | 542.1 ms | 14.4 ms | 15.0 M | $1.81 | $13.22 | Replaced repeated nested Pi/OMP JSON scans with single-pass pull parsing while preserving strict validation and cross-file deduplication. |
 | 11 | KEEP | 86.65 | 516.3 ms | 14.5 ms | 15.0 M | $2.37 | $15.59 | Flattened Pi/OMP event activity and deduplication keys into per-file buffers, reducing allocations and cold RSS by 70 MB. |
 | 12 | KEEP | 78.03 | 420.5 ms | 14.5 ms | 15.1 M | $2.33 | $17.92 | Parallelized Codex snapshot refresh with other harness parsing on the shared worker pool while preserving real leaf-file validation and deterministic session ordering. |
+| 13 | KEEP | 72.53 | 437.6 ms | 12.0 ms | 16.9 M | $2.24 | $20.16 | Parallelized session-directory and pricing discovery with bounded worker-pool fan-out, preserving deterministic ordering and real leaf-file stat validation. |

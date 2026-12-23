@@ -9,11 +9,37 @@ priv struct AgyTurn {
     pub tok: u64
 }
 
+/// Candidate priority is per conversation. A stale primary still shadows its
+/// alternatives, and an I/O failure must not look like a missing transcript.
+priv fn find_transcript(
+    root: str,
+    conv_id: str,
+    tz: time.TimeZone,
+    start_cutoff_day: i64,
+) -> (bool, Option<(str, CachedFileKey)>) needs { std.sys.Fs } {
+    let names: [str; 4] = [
+        ".system_generated/logs/transcript_full.jsonl",
+        ".system_generated/logs/transcript.jsonl",
+        "transcript_full.jsonl.zst",
+        "transcript_full.jsonl",
+    ]
+    for i in 0..4u64 {
+        let path = "${root}/${conv_id}/${names[i]}"
+        let (ok, st_opt) = stat_checked(path)
+        if !ok { return (false, .None) }
+        let .Some(st) = st_opt else { continue }
+        if timestamp_to_local_day_num(tz, st.modified) < start_cutoff_day { break }
+        let file = CachedFileKey { path, mtime_ns: st.modified.ns, size: st.len }
+        return (true, .Some((conv_id.clone(), move file)))
+    }
+    (true, .None)
+}
+
 pub fn collect_antigravity_transcripts(
     home: str,
     tz: time.TimeZone,
     start_cutoff_day: i64,
-) -> (bool, Vec<CachedFileKey>) needs { std.sys.Fs } {
+) -> (bool, Vec<CachedFileKey>) needs { std.sys.Fs, std.tasks.Tasks } {
     let traces = std.path.join(home, "traces")
     let roots: [str; 4] = [
         "${home}/.gemini/antigravity-cli/brain",
@@ -40,34 +66,18 @@ pub fn collect_antigravity_transcripts(
                 continue
             }
         }
-        for i in 0..dirs.len() {
-            if !(dirs[i].kind is .Dir) { continue }
-            let conv_id = dirs[i].name
-            let cands: [str; 4] = [
-                "${root}/${conv_id}/.system_generated/logs/transcript_full.jsonl",
-                "${root}/${conv_id}/.system_generated/logs/transcript.jsonl",
-                "${root}/${conv_id}/transcript_full.jsonl.zst",
-                "${root}/${conv_id}/transcript_full.jsonl",
-            ]
-            for c in 0..4u64 {
-                let cand = cands[c]
-                let (st_ok, st_opt) = stat_checked(cand)
-                if !st_ok {
-                    all_ok = false
-                    break
-                }
-                let .Some(st) = st_opt else { continue }
-                let day = timestamp_to_local_day_num(tz, st.modified)
-                if day >= start_cutoff_day {
-                    if seen_convs.insert(conv_id.clone()) {
-                        out.push(CachedFileKey {
-                            path: cand.clone(),
-                            mtime_ns: st.modified.ns,
-                            size: st.len,
-                        })
-                    }
-                }
-                break
+        let ids: Vec<str> = Vec.with_capacity(dirs.len())
+        for entry in move dirs {
+            if entry.kind is .Dir { ids.push(entry.name) }
+        }
+        let results = map_source_entries(ids.view_of()) { id =>
+            find_transcript(root, id, tz, start_cutoff_day)
+        }
+        for result in move results {
+            let (ok, hit) = move result
+            if !ok { all_ok = false }
+            if move hit is .Some((id, file)) {
+                if seen_convs.insert(id) { out.push(file) }
             }
         }
     }

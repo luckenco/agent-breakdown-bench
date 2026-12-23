@@ -177,7 +177,7 @@ priv fn parse_cost_obj(c: std.json.Cursor) -> Option<PriceRate> {
     .Some(PriceRate { input: inp, output: out, cache_read: cr, cache_write: cw, tiers: move tiers })
 }
 
-priv fn overlay_pricing_object(mut rates: Map<str, PriceRate>, obj: std.json.Cursor) {
+priv fn collect_pricing_rows(mut rows: Vec<(str, PriceRate)>, obj: std.json.Cursor) {
     let root = obj
     while (root.next_field() catch { std.json.Bad { .. } => .None }) is .Some(gf) {
         let gk = gf.value.kind() catch { std.json.Bad { .. } => .Null }
@@ -199,24 +199,18 @@ priv fn overlay_pricing_object(mut rates: Map<str, PriceRate>, obj: std.json.Cur
             let .Some(raw_id) = id_opt else { continue }
             let .Some(rate) = rate_opt else { continue }
             let id = to_ascii_lower(raw_id)
-            if !rates.contains_str(id) {
-                rates.insert(id.clone(), rate.clone())
-            }
-            let last_slash: Option<u64> = .None
-            for i in 0..id.len() {
-                if id.byte(i) == '/' { last_slash = .Some(i) }
-            }
-            if last_slash is .Some(pos) {
+            if std.bytes.rfind_byte(id, '/') is .Some(pos) {
                 let bare = id[pos + 1..id.len()].clone()
-                if !rates.contains_str(bare) {
-                    rates.insert(bare, rate)
-                }
+                rows.push((id, rate.clone()))
+                rows.push((bare, rate))
+            } else {
+                rows.push((id, rate))
             }
         }
     }
 }
 
-pub fn load_pricing_catalog(home: str) -> PricingCatalog needs { std.sys.Fs, std.sys.Env } {
+pub fn load_pricing_catalog(home: str) -> PricingCatalog needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     let cat = build_fallback_pricing()
     let bun_root = match std.sys.Env.var("BUN_INSTALL") {
         .Some(v) if !v.is_empty() => v
@@ -233,19 +227,21 @@ pub fn load_pricing_catalog(home: str) -> PricingCatalog needs { std.sys.Fs, std
     let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return cat }
     // Sort filenames deterministically for consistent overlay order.
     let names: Vec<str> = []
-    for i in 0..entries.len() {
-        if entries[i].name.ends_with(".json") {
-            names.push(entries[i].name.clone())
-        }
+    for entry in move entries {
+        if entry.name.ends_with(".json") { names.push(entry.name) }
     }
     names.sort()
-    let buf = std.bytes.Bytes.with_capacity(65536)
-    for i in 0..names.len() {
-        buf.clear()
-        let full = std.path.join(dir, names[i])
-        let ok = try { std.sys.Fs.read_into(full, mut buf)?; true } catch { std.sys.IoError { .. } => false }
-        if ok {
-            with_strict_json_object(buf.view_of()) { obj => overlay_pricing_object(mut cat.rates, obj) }
+    let overlays = map_source_entries(names.view_of()) { name =>
+        let rows: Vec<(str, PriceRate)> = []
+        let buf = std.sys.Fs.read(std.path.join(dir, name)) catch { std.sys.IoError { .. } => return rows }
+        with_strict_json_object(buf.view_of()) { obj => collect_pricing_rows(mut rows, obj) }
+        rows
+    }
+    // First definition wins, including built-ins and bare-model aliases.
+    for rows in move overlays {
+        for row in move rows {
+            let (id, rate) = move row
+            let _ = cat.rates.ensure(id, rate)
         }
     }
     cat

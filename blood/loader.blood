@@ -14,7 +14,7 @@ priv fn discover_sessions(
     roots: [str],
     tz: time.TimeZone,
     start_cutoff_day: i64,
-) -> (bool, Vec<CachedFileKey>) needs { std.sys.Fs } {
+) -> (bool, Vec<CachedFileKey>) needs { std.sys.Fs, std.tasks.Tasks } {
     let seen_stems: Set<str> = Set.new()
     let ordered: Vec<CachedFileKey> = []
     let walk_ok = true

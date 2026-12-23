@@ -194,63 +194,90 @@ priv fn flush_buffered_line(
     }
 }
 
-/// Walk a directory tree in deterministic parent-before-descendant order, collecting regular files
-/// matching `.jsonl` or `.jsonl.zst` whose local mtime day is `>= start_cutoff_day`.
-/// Returns `(all_ok, files)` where `all_ok` is `false` if any non-`NotFound` directory/stat error occurred.
-pub fn walk_jsonl_files(root: str, tz: time.TimeZone, start_cutoff_day: i64) -> (bool, Vec<CachedFileKey>) needs { std.sys.Fs } {
-    let out: Vec<CachedFileKey> = []
-    let (root_ok, root_ex) = fs_exists_checked(root)
-    if !root_ok { return (false, out) }
-    if !root_ex { return (true, out) }
-
-    let all_ok = true
-    let stack: Vec<str> = [root.clone()]
-    while !stack.is_empty() {
-        let dir = stack.pop() catch { std.NotFound => break }
-        let entries = match (try std.sys.Fs.list(dir)) {
-            .Ok(es) => es
-            .Err(e) => {
-                if !(e.kind is .NotFound || e.kind is .NotDir) { all_ok = false }
-                continue
-            }
-        }
-        let file_names: Vec<str> = []
-        let sub_dirs: Vec<str> = []
-        for i in 0..entries.len() {
-            match entries[i].kind {
-                .Dir => sub_dirs.push(entries[i].name.clone())
-                .File => {
-                    if entries[i].name.ends_with(".jsonl") || entries[i].name.ends_with(".jsonl.zst") {
-                        file_names.push(entries[i].name.clone())
-                    }
+/// Append this directory's files in name order and push children in reverse
+/// order so a stack pop always takes the lexically first remaining subtree.
+priv fn collect_jsonl_dir(
+    dir: str,
+    tz: time.TimeZone,
+    start_cutoff_day: i64,
+    mut out: Vec<CachedFileKey>,
+    mut stack: Vec<str>,
+) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, .. } => return kind is .NotFound || kind is .NotDir
+    }
+    let file_names: Vec<str> = []
+    let sub_dirs: Vec<str> = []
+    for entry in move entries {
+        match entry.kind {
+            .Dir => sub_dirs.push(entry.name)
+            .File => {
+                if entry.name.ends_with(".jsonl") || entry.name.ends_with(".jsonl.zst") {
+                    file_names.push(entry.name)
                 }
-                _ => {}
             }
+            _ => {}
         }
-        file_names.sort()
-        sub_dirs.sort()
-        for i in 0..file_names.len() {
-            let full = std.path.join(dir, file_names[i])
-            let (st_ok, st_opt) = stat_checked(full)
-            if !st_ok {
-                all_ok = false
-                continue
-            }
-            let .Some(st) = st_opt else { continue }
-            let day = timestamp_to_local_day_num(tz, st.modified)
-            if day >= start_cutoff_day {
-                out.push(CachedFileKey {
-                    path: full,
-                    mtime_ns: st.modified.ns,
-                    size: st.len,
-                })
-            }
+    }
+    file_names.sort()
+    sub_dirs.sort()
+    let all_ok = true
+    for name in file_names {
+        let full = std.path.join(dir, name)
+        let (st_ok, st_opt) = stat_checked(full)
+        if !st_ok { all_ok = false }
+        let .Some(st) = st_opt else { continue }
+        if timestamp_to_local_day_num(tz, st.modified) >= start_cutoff_day {
+            out.push(CachedFileKey { path: full, mtime_ns: st.modified.ns, size: st.len })
         }
-        let s_idx = sub_dirs.len()
-        while s_idx > 0 {
-            s_idx -= 1
-            stack.push(std.path.join(dir, sub_dirs[s_idx]))
+    }
+    let i = sub_dirs.len()
+    while i > 0 {
+        i -= 1
+        stack.push(std.path.join(dir, sub_dirs[i]))
+    }
+    all_ok
+}
+
+/// Four session trees and the pricing directory can be active together.
+/// Give each a share of the pool instead of submitting a full pool of workers
+/// per source. Results stay in name order regardless of completion order.
+pub fn map_source_entries<T: std.Portable>(
+    names: [str],
+    load: |str| -> T from {},
+) -> Vec<T> needs { std.tasks.Tasks } {
+    if names.len == 0 { return [] }
+    let workers = (std.tasks.Tasks.width() + 4) / 5
+    let chunk = (names.len - 1) / workers + 1
+    std.tasks.par_map_dynamic(names, chunk, load)
+}
+
+/// Distribute independent project directories across the pool. Only split at
+/// the root: each worker uses an iterative DFS, and par_map_dynamic returns
+/// subtrees in input order so the first occurrence of a session still wins.
+pub fn walk_jsonl_files(
+    root: str,
+    tz: time.TimeZone,
+    start_cutoff_day: i64,
+) -> (bool, Vec<CachedFileKey>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let out: Vec<CachedFileKey> = []
+    let projects: Vec<str> = []
+    let all_ok = collect_jsonl_dir(root, tz, start_cutoff_day, mut out, mut projects)
+    projects.reverse()
+    let subtrees = map_source_entries(projects.view_of()) { project =>
+        let files: Vec<CachedFileKey> = []
+        let stack: Vec<str> = []
+        let ok = collect_jsonl_dir(project, tz, start_cutoff_day, mut files, mut stack)
+        while !stack.is_empty() {
+            let dir = stack.pop() catch { std.NotFound => break }
+            if !collect_jsonl_dir(dir, tz, start_cutoff_day, mut files, mut stack) { ok = false }
         }
+        (ok, move files)
+    }
+    for subtree in move subtrees {
+        let (ok, files) = move subtree
+        if !ok { all_ok = false }
+        out.append_move(move files)
     }
     (all_ok, move out)
 }

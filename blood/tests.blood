@@ -350,6 +350,50 @@ test "unicode-escaped JSON keys, offsetless local timestamps, and IEEE-754 prici
     assert pricing_catalog_fingerprint(c1) != pricing_catalog_fingerprint(c2)
 }
 
+test "warm discovery preserves nested project, trace and pricing precedence across leaf edits" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("BUN_INSTALL", "/bun")
+        std.sys.Env.Test.set("TZ", "UTC")
+        let root = "/home/u/.omp/agent/sessions"
+        let leaf = "${root}/a/nested/s.jsonl"
+        let trace = "/home/u/traces/omp/sessions"
+        let prices = "/bun/install/global/node_modules/@earendil-works/pi-ai/dist/providers/data"
+        std.sys.Fs.make_dir_all("${root}/z")?
+        std.sys.Fs.make_dir_all("${root}/a/nested")?
+        std.sys.Fs.make_dir_all(trace)?
+        std.sys.Fs.make_dir_all(prices)?
+        let msg = "{\"type\":\"session\",\"timestamp\":\"1970-01-01T00:00:00Z\"}\n{\"type\":\"message\",\"model\":\"custom\",\"usage\":{\"input\":"
+        std.sys.write_text("${trace}/s.jsonl", "${msg}5000000}}")?
+        std.sys.write_text("${root}/z/s.jsonl", "${msg}4000000}}")?
+        std.sys.write_text(leaf, "${msg}1000000}}")?
+        std.sys.write_text("${prices}/z.json", "{\"g\":{\"k\":{\"id\":\"custom\",\"cost\":{\"input\":9}}}}")?
+        let rate = "{\"g\":{\"k\":{\"id\":\"provider/custom\",\"cost\":{\"input\":"
+        std.sys.write_text("${prices}/a.json", "${rate}2}}}}")?
+
+        let cold = load_all_sessions(.None, false)
+        assert cold.sessions.len() == 1 && cold.sessions[0].days[0].total_cost == 2.0
+        // Same-size pricing edit, then same-size leaf edit with a new mtime.
+        std.sys.write_text("${prices}/a.json", "${rate}3}}}}")?
+        assert load_all_sessions(.None, false).sessions[0].days[0].total_cost == 3.0
+        std.sys.write_text(leaf, "${msg}2000000}}")?
+        std.sys.Fs.set_times(leaf, .Omit, .Now)?
+        assert load_all_sessions(.None, false).sessions[0].days[0].total_cost == 6.0
+
+        // Size alone must invalidate. Deletion promotes the next project, then the archive.
+        let stamp = std.sys.Fs.stat(leaf)?.modified
+        std.sys.write_text(leaf, "${msg}10000000}}")?
+        std.sys.Fs.set_times(leaf, .Omit, .At { value: stamp })?
+        assert load_all_sessions(.None, false).sessions[0].days[0].tokens == 10000000
+        std.sys.Fs.remove(leaf)?
+        assert load_all_sessions(.None, false).sessions[0].days[0].tokens == 4000000
+        std.sys.Fs.remove("${root}/z/s.jsonl")?
+        assert load_all_sessions(.None, false).sessions[0].days[0].tokens == 5000000
+        std.sys.Fs.remove("${trace}/s.jsonl")?
+        assert load_all_sessions(.None, false).sessions.is_empty()
+    }
+}
+
 test "warm cache replays valid sessions, rejects partial cache JSON, and evicts failed reparses" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         let tz = time.TimeZone.utc()
