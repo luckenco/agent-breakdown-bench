@@ -200,11 +200,23 @@ pub fn resolve_codex_rollout_file(home: str, rollout_path: str) -> Option<Cached
     archived
 }
 
+priv fn may_have_token_usage(line: [u8]) -> bool {
+    if std.bytes.find(line, 0, line.len, "\"total_token_usage\"") != line.len { return true }
+
+    // Every escaped character in this key is '_' or lowercase ASCII (\u005F..\u007A).
+    // Don't send unrelated escapes such as terminal colors (\u001b) through the JSON parser.
+    let pos: u64 = 0
+    while pos < line.len {
+        let esc = std.bytes.find(line, pos, line.len, "\\u00")
+        if line.len - esc < 6 { break }
+        if line[esc + 4] >= '5' && line[esc + 4] <= '7' { return true }
+        pos = esc + 4
+    }
+    false
+}
+
 priv fn scan_codex_line_into(line: [u8], mut latest: Option<CodexTokenSplit>) {
-    if line.len == 0 { return }
-    // Fast byte pre-filter: skip 99% of rollout lines before touching JSON parser;
-    // bypass pre-filter if line contains `\u` unicode escape so escaped JSON keys are never missed.
-    if !bytes_contains_str(line, "\"total_token_usage\"") && !bytes_contains_str(line, "\\u") { return }
+    if !may_have_token_usage(line) { return }
     let .Some(obj) = parse_strict_json_object(line) else { return }
     let payload = obj.field("payload") catch { std.json.Bad { .. } => return }
     let info = payload.field("info") catch { std.json.Bad { .. } => return }

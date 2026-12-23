@@ -8,29 +8,6 @@ pub fn json_key_eq(raw: [u8], want: str) -> bool {
     std.json.key_eq(raw, want)
 }
 
-pub fn bytes_contains_str(hay: [u8], needle: str) -> bool {
-    let nlen = needle.len()
-    if nlen == 0 { return true }
-    if hay.len < nlen { return false }
-    let first = needle.byte(0)
-    let limit = hay.len - nlen
-    let i: u64 = 0
-    while i <= limit {
-        if hay[i] == first {
-            let ok = for j in 1..nlen {
-                if hay[i + j] != needle.byte(j) {
-                    break false
-                }
-            } else {
-                true
-            }
-            if ok { return true }
-        }
-        i += 1
-    }
-    false
-}
-
 /// Strictly parse and validate a complete RFC 8259 JSON object with no trailing tokens.
 /// Rejects truncated JSON (`{`, `{"a":1`) and trailing garbage (`{"a":1} junk`).
 pub fn parse_strict_json_object(bytes: [u8]) -> Option<std.json.Cursor> {
@@ -79,35 +56,29 @@ priv fn feed_stream_lines(
     on_line: |[u8]| -> () from { on_line },
 ) {
     let start: u64 = 0
-    for i in 0..chunk.len {
-        if chunk[i] == '\n' {
-            if skip_oversized {
-                line_buf.clear()
-                skip_oversized = false
-            } else if line_buf.is_empty() {
-                let seg = chunk[start..i]
-                let end = if seg.len > 0 && seg[seg.len - 1] == '\r' { seg.len - 1 } else { seg.len }
-                if end > MAX_LINE_BYTES {
-                    had_oversized = true
-                } else if end > 0 {
-                    on_line(seg[0..end])
-                }
-            } else {
-                let seg = chunk[start..i]
-                if line_buf.len() + seg.len <= MAX_LINE_BYTES {
-                    line_buf.push_bytes(seg)
-                    let v = line_buf.view_of()
-                    let end = if v.len > 0 && v[v.len - 1] == '\r' { v.len - 1 } else { v.len }
-                    if end > 0 {
-                        on_line(v[0..end])
-                    }
-                } else {
-                    had_oversized = true
-                }
-                line_buf.clear()
+    while start < chunk.len {
+        let i = std.bytes.find_byte(chunk, start, chunk.len, '\n')
+        if i == chunk.len { break } // Carry the incomplete line, including any trailing CR.
+        let seg = chunk[start..i]
+        if skip_oversized {
+            skip_oversized = false
+        } else if line_buf.is_empty() {
+            let end = if seg.len > 0 && seg[seg.len - 1] == '\r' { seg.len - 1 } else { seg.len }
+            if end > MAX_LINE_BYTES {
+                had_oversized = true
+            } else if end > 0 {
+                on_line(seg[..end])
             }
-            start = i + 1
+        } else {
+            if line_buf.len() + seg.len <= MAX_LINE_BYTES {
+                line_buf.push_bytes(seg)
+                flush_buffered_line(line_buf, on_line)
+            } else {
+                had_oversized = true
+            }
+            line_buf.clear()
         }
+        start = i + 1
     }
     if start < chunk.len && !skip_oversized {
         let tail = chunk[start..chunk.len]
@@ -182,7 +153,7 @@ pub fn for_each_line_file_capped(
     }
 
     if !skip_oversized && !line_buf.is_empty() {
-        flush_final_line(line_buf, on_line)
+        flush_buffered_line(line_buf, on_line)
     }
     !had_oversized
 }
@@ -196,7 +167,7 @@ pub fn for_each_line_file(
     for_each_line_file_capped(path, MAX_ZSTD_OUT_BYTES, on_line)
 }
 
-priv fn flush_final_line(
+priv fn flush_buffered_line(
     line_buf: std.bytes.Bytes,
     on_line: |[u8]| -> () from { on_line },
 ) {
@@ -319,19 +290,9 @@ pub struct LineSpan {
 }
 
 pub fn next_nonempty_line(data: [u8], mut pos: u64) -> Option<LineSpan> {
-    let n = data.len
-    while pos < n {
+    while pos < data.len {
         let start = pos
-        while pos < n && data[pos] != '\n' {
-            pos += 1
-        }
-        let end = pos
-        if pos < n && data[pos] == '\n' {
-            pos += 1
-        }
-        if end > start && data[end - 1] == '\r' {
-            end -= 1
-        }
+        let end = std.bytes.next_line(data, mut pos)
         if end > start {
             return .Some(LineSpan { start, end })
         }

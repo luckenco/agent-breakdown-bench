@@ -187,6 +187,23 @@ test "Codex rollout scanner handles both plain and zstd-compressed streams" {
     assert se.total_tokens == 12000 && se.uncached == 2000 && se.cached == 8000 && se.output == 2000
 }
 
+test "Codex streaming keeps escaped usage keys across chunks and an unterminated last line" {
+    provide { std.sys.MemFs } {
+        let doc = std.bytes.Bytes.with_capacity(66000)
+        doc.push_str("{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":1}}}}\r\n\r\n")
+        doc.push_str("{\"text\":\"\\u001b[0m")
+        let prefix = "\",\"payload\":{\"info\":{\"total\\u00"
+        while doc.len() + prefix.len() < 65536 { doc.push_byte('x') }
+        doc.push_str(prefix)
+        doc.push_str("5Fto\\u006ben_usage\":{\"total_tokens\":42}}}}")
+        std.sys.Fs.write_atomic("/split.jsonl", doc.view_of())?
+        let (ok, split) = scan_codex_rollout_split("/split.jsonl")
+        assert ok
+        let .Some(sp) = split else { assert false; return }
+        assert sp.total_tokens == 42
+    }
+}
+
 test "Pi undated file still registers entry identities and pricing fingerprint changes on rate edit" {
     let tz = time.TimeZone.utc()
     let cat1 = build_fallback_pricing()
