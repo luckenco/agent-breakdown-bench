@@ -17,3 +17,5 @@
 - **R14 REVERT** ($1.51, 411.1s): Deferred pricing catalog JSON parsing until a harness cache miss, retaining full content-based pricing invalidation. — score 71.93 vs best 72.53 (<1.5% geomean improvement)
 - **R15 KEEP** ($1.14, 222.4s): Scheduled larger files first across parallel parsers, restoring discovery order before deduplication and aggregation. | score 72.53->69.86, cold1y 437.6->397.3ms, warm1y 12.0->12.3ms, wRSS 17.0MiB
 - **R16 KEEP** ($1.07, 190.7s): Parallelized binary cache decoding across independently framed harness snapshots and Codex rollouts while retaining whole-cache checksum and leaf-file validation. | score 69.86->67.77, cold1y 397.3->381.0ms, warm1y 12.3->12.1ms, wRSS 17.7MiB
+- **R17 REVERT** ($0.46, 80.1s): Reused the most recently inserted aggregation key and borrowed map lookups to avoid repeated hashing and key cloning. — score 66.78 vs best 67.77 (<1.5% geomean improvement)
+- **R18 REVERT** ($0.64, 147.8s): Batch harness aggregation into day-indexed counters, eliminating repeated string-map updates before rendering. — score 67.25 vs best 67.77 (<1.5% geomean improvement)
