@@ -162,6 +162,25 @@ impl RangeData {
     }
 }
 
+/// Keep the initial ranges with the index and calendar date they came from.
+pub struct Report {
+    pub activity: ActivityIndex,
+    pub today: NaiveDate,
+    pub ranges: HashMap<usize, RangeData>,
+}
+
+impl Report {
+    pub fn new(
+        activity: ActivityIndex,
+        today: NaiveDate,
+        harness_filter: &str,
+        group_mode: GroupMode,
+    ) -> Self {
+        let ranges = build_ranges(&activity, today, harness_filter, group_mode);
+        Self { activity, today, ranges }
+    }
+}
+
 pub fn build_ranges(
     activity: &ActivityIndex,
     end_date: NaiveDate,

@@ -457,8 +457,20 @@ fn model_switch_preserves_prior_days_and_idle_models() {
 
 #[test]
 fn tui_app_navigation_drilldown_and_render_sizes() {
+    use crate::aggregate::Report;
     use crate::model::{GroupMode, SessionRecord};
     use crate::tui::{app::App, render_once_snapshot};
+
+    fn make_app(
+        sessions: &ActivityIndex,
+        today: chrono::NaiveDate,
+        range_idx: usize,
+        mode_idx: usize,
+        group_mode: GroupMode,
+    ) -> App {
+        let report = Report::new(sessions.clone(), today, "all", group_mode);
+        App::new(report, None, range_idx, mode_idx, "all".into(), group_mode, 12.3)
+    }
 
     let today = today_local();
     let dk = day_key_from_date(today);
@@ -466,7 +478,7 @@ fn tui_app_navigation_drilldown_and_render_sizes() {
     session.add(dk, "openai/gpt-6.2-sol", 4, 1500, 0.42);
     let sessions = ActivityIndex::from_sessions([&session]);
 
-    let mut app = App::new(sessions.clone(), today, None, 1, 0, "all".into(), GroupMode::Harness, 12.3);
+    let mut app = make_app(&sessions, today, 1, 0, GroupMode::Harness);
     assert_eq!(app.current_days(), 30);
     app.next_range();
     assert_eq!(app.current_days(), 90);
@@ -498,7 +510,7 @@ fn tui_app_navigation_drilldown_and_render_sizes() {
 
     // Render across small, medium, and wide terminal dimensions with zero panics.
     for (w, h) in [(40, 14), (80, 24), (118, 32), (140, 40)] {
-        let out = render_once_snapshot(sessions.clone(), today, None, 1, 0, "all".into(), GroupMode::Harness, 12.3, w, h);
+        let out = render_once_snapshot(make_app(&sessions, today, 1, 0, GroupMode::Harness), w, h);
         assert!(!out.is_empty());
     }
     // Inspect plain TestBackend buffer text for exact row-level assertions (no ANSI noise).
@@ -512,7 +524,7 @@ fn tui_app_navigation_drilldown_and_render_sizes() {
         h: u16,
     ) -> Vec<String> {
         use ratatui::{backend::TestBackend, Terminal};
-        let mut a = App::new(sessions.clone(), today, None, range_idx, mode_idx, "all".into(), group_mode, 12.3);
+        let mut a = make_app(sessions, today, range_idx, mode_idx, group_mode);
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| crate::tui::ui::render(f, &mut a)).unwrap();
         let buf = term.backend().buffer();
@@ -546,13 +558,13 @@ fn tui_app_navigation_drilldown_and_render_sizes() {
         "heatmap must not overwrite activity card bottom border: {act_bottom:?}"
     );
 
-    let out_1y = render_once_snapshot(sessions.clone(), today, None, 3, 3, "all".into(), GroupMode::Model, 12.3, 118, 36);
+    let out_1y = render_once_snapshot(make_app(&sessions, today, 3, 3, GroupMode::Model), 118, 36);
     assert!(out_1y.contains("gpt-6.2-sol"));
 
     // Help/Detail modals must swallow background keys.
     use crate::tui::handle_key_event;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    let mut modal_app = App::new(sessions.clone(), today, None, 1, 0, "all".into(), GroupMode::Harness, 12.3);
+    let mut modal_app = make_app(&sessions, today, 1, 0, GroupMode::Harness);
     modal_app.show_help = true;
     handle_key_event(&mut modal_app, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
     handle_key_event(&mut modal_app, KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
@@ -587,12 +599,13 @@ fn tui_app_navigation_drilldown_and_render_sizes() {
     assert!(widths[1] >= 1 && widths[2] >= 1);
 
     // Refresh preserves calendar date across midnight rollover & clears disappeared detail model.
-    let mut ref_app = App::new(sessions.clone(), today, None, 1, 0, "all".into(), GroupMode::Model, 5.0);
+    let mut ref_app = make_app(&sessions, today, 1, 0, GroupMode::Model);
     ref_app.detail_key = Some("openai/gpt-6.2-sol".into());
     ref_app.selected_day_idx = 29; // today
     let prev_date = ref_app.current_range().days[29].date;
     let tomorrow = today + chrono::Duration::days(1);
-    ref_app.replace_data(ActivityIndex::default(), tomorrow, 3.0);
+    let refreshed = Report::new(ActivityIndex::default(), tomorrow, "all", GroupMode::Model);
+    ref_app.replace_data(refreshed, 3.0);
     assert!(ref_app.detail_key.is_none(), "disappeared model must close detail modal");
     assert_eq!(ref_app.selected_day_idx, 28, "calendar date must shift from idx 29 to 28 across midnight");
     assert_eq!(ref_app.current_range().days[ref_app.selected_day_idx].date, prev_date);

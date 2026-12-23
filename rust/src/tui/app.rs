@@ -1,5 +1,5 @@
 use crate::activity::ActivityIndex;
-use crate::aggregate::{build_ranges, graph_metric_for_range, RangeData};
+use crate::aggregate::{build_ranges, graph_metric_for_range, RangeData, Report};
 use crate::cli::metric_from_idx;
 use crate::model::{GroupMode, Metric, RANGE_DAYS};
 use chrono::NaiveDate;
@@ -45,10 +45,8 @@ pub struct App {
 }
 
 impl App {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        activity: ActivityIndex,
-        today: NaiveDate,
+        report: Report,
         sessions_dir: Option<PathBuf>,
         range_idx: usize,
         mode_idx: usize,
@@ -56,7 +54,7 @@ impl App {
         group_mode: GroupMode,
         last_load_ms: f64,
     ) -> Self {
-        let ranges = build_ranges(&activity, today, &harness_filter, group_mode);
+        let Report { activity, today, ranges } = report;
         let days = RANGE_DAYS[range_idx];
         let selected_day_idx = ranges[&days].days.len().saturating_sub(1);
         Self {
@@ -268,17 +266,18 @@ impl App {
         false
     }
 
-    pub fn replace_data(&mut self, activity: ActivityIndex, today: NaiveDate, load_ms: f64) {
+    pub fn replace_data(&mut self, report: Report, load_ms: f64) {
         let prev_date = self
             .current_range()
             .days
             .get(self.selected_day_idx)
             .map(|d| d.date);
-        self.activity = activity;
-        self.today = today;
+        self.activity = report.activity;
+        self.today = report.today;
+        self.ranges = report.ranges;
         self.last_load_ms = load_ms;
         self.status_msg = Some(format!("refreshed in {load_ms:.0}ms"));
-        self.rebuild_ranges();
+        self.clamp_selection();
 
         // Preserve inspected calendar date across midnight rollovers.
         if let Some(d) = prev_date {

@@ -48,7 +48,12 @@ fn databases(paths: [PathBuf; 2]) -> Vec<(PathBuf, DbStamp)> {
 }
 
 impl Inputs {
-    pub fn discover(cutoff: DayKey) -> (Self, PricingCatalog, Option<ActivityIndex>) {
+    /// Prepare a candidate while the files are being checked. `prepare` must
+    /// have no side effects: any mismatched input discards its result.
+    pub fn discover<T: Send>(
+        cutoff: DayKey,
+        prepare: impl FnOnce(ActivityIndex) -> T + Send,
+    ) -> (Self, PricingCatalog, Option<T>) {
         let home = home_dir();
         let traces = traces_root();
         let pi_roots = [home.join(".pi/agent/sessions"), traces.join("pi/sessions")];
@@ -64,20 +69,31 @@ impl Inputs {
         let mut omp = Vec::new();
         let mut claude = Vec::new();
         let mut ag = Vec::new();
-        let mut snapshot = None;
+        let mut candidate = None;
         let pricing = rayon::in_place_scope(|scope| {
+            scope.spawn(|_| {
+                let path = xdg_cache_dir().join("activity-v1.bin");
+                let Some(s) = ACTIVITY_CACHE.read::<Snapshot>(&path) else {
+                    return;
+                };
+                if s.inputs.cutoff != cutoff
+                    || s.event_cache != file_stamp(&AppCache::cache_path())
+                    || !s.index.valid_model_ids()
+                {
+                    return;
+                }
+                let (prepared, valid_rollouts) = rayon::join(
+                    || prepare(s.index),
+                    || codex::rollouts_match(&s.rollouts, &traces),
+                );
+                if valid_rollouts {
+                    candidate = Some((s.inputs, prepared));
+                }
+            });
             scope.spawn(|_| pi = session_files(&pi_roots, cutoff));
             scope.spawn(|_| omp = session_files(&omp_roots, cutoff));
             scope.spawn(|_| claude = session_files(&claude_roots, cutoff));
             scope.spawn(|_| ag = antigravity::transcript_files(&ag_roots, cutoff));
-            scope.spawn(|_| {
-                let path = xdg_cache_dir().join("activity-v1.bin");
-                snapshot = ACTIVITY_CACHE.read::<Snapshot>(&path).filter(|s| {
-                    s.event_cache == file_stamp(&AppCache::cache_path())
-                        && s.index.valid_model_ids()
-                        && codex::rollouts_match(&s.rollouts, &traces)
-                });
-            });
             PricingCatalog::load_cached()
         });
         let inputs = Self {
@@ -105,8 +121,10 @@ impl Inputs {
                 traces.join("opencode/opencode.sqlite"),
             ]),
         };
-        let index = snapshot.filter(|s| s.inputs == inputs).map(|s| s.index);
-        (inputs, pricing, index)
+        let prepared = candidate
+            .filter(|(cached, _)| *cached == inputs)
+            .map(|(_, prepared)| prepared);
+        (inputs, pricing, prepared)
     }
 
     pub fn save(self, rollouts: Vec<codex::RolloutSource>, index: ActivityIndex) -> ActivityIndex {

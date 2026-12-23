@@ -1,7 +1,6 @@
 pub mod app;
 pub mod ui;
 
-use crate::model::GroupMode;
 use crate::tui::app::App;
 use crossterm::cursor::Show;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -14,7 +13,6 @@ use ratatui::buffer::Buffer;
 use ratatui::style::{Color, Modifier};
 use ratatui::Terminal;
 use std::io::{self, Write};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static TERM_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -128,8 +126,12 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) -> bool {
             app.day_focus = !app.day_focus;
         }
         KeyCode::Char('r') | KeyCode::Char('R') => {
-            let (today, activity, ms) = crate::load_activity(app.sessions_dir.as_ref());
-            app.replace_data(activity, today, ms);
+            let (report, ms) = crate::load_report(
+                app.sessions_dir.as_ref(),
+                &app.harness_filter,
+                app.group_mode,
+            );
+            app.replace_data(report, ms);
         }
         _ => {}
     }
@@ -179,29 +181,7 @@ pub fn run_interactive(mut app: App) -> io::Result<()> {
 }
 
 /// Renders a crisp non-interactive truecolor ANSI snapshot using ratatui's TestBackend.
-#[allow(clippy::too_many_arguments)]
-pub fn render_once_snapshot(
-    activity: crate::activity::ActivityIndex,
-    today: chrono::NaiveDate,
-    sessions_dir: Option<PathBuf>,
-    range_idx: usize,
-    mode_idx: usize,
-    harness_filter: String,
-    group_mode: GroupMode,
-    load_ms: f64,
-    width: u16,
-    height: u16,
-) -> String {
-    let mut app = App::new(
-        activity,
-        today,
-        sessions_dir,
-        range_idx,
-        mode_idx,
-        harness_filter,
-        group_mode,
-        load_ms,
-    );
+pub fn render_once_snapshot(mut app: App, width: u16, height: u16) -> String {
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("TestBackend init");
     terminal

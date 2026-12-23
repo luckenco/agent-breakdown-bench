@@ -13,13 +13,11 @@ mod tui;
 mod tests;
 
 use activity::ActivityIndex;
-use aggregate::build_ranges;
+use aggregate::Report;
 use cache::AppCache;
 use chrono::Duration;
 use cli::{metric_from_idx, parse_args};
-use model::{
-    day_key_from_date, today_local, DayKey, Harness, MAX_RANGE_DAYS, RANGE_DAYS,
-};
+use model::{day_key_from_date, today_local, GroupMode, Harness, MAX_RANGE_DAYS, RANGE_DAYS};
 use parsers::{antigravity, claude, codex, opencode, pi, session_files};
 use pricing::PricingCatalog;
 use snapshot::Inputs;
@@ -28,27 +26,29 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::time::Instant;
 
-fn load_activity(sessions_dir: Option<&PathBuf>) -> (chrono::NaiveDate, ActivityIndex, f64) {
+fn load_report(
+    sessions_dir: Option<&PathBuf>,
+    harness_filter: &str,
+    group_mode: GroupMode,
+) -> (Report, f64) {
     let t0 = Instant::now();
     let today = today_local();
     let start_cutoff_day = day_key_from_date(today - Duration::days(MAX_RANGE_DAYS - 1));
-    let activity = if let Some(dir) = sessions_dir {
+    let prepare = |activity| Report::new(activity, today, harness_filter, group_mode);
+    let report = if let Some(dir) = sessions_dir {
         let files = session_files(std::slice::from_ref(dir), start_cutoff_day);
         let (sessions, _) =
             pi::parse_pi_family(Harness::Pi, &files, &PricingCatalog::load(), &mut HashMap::new());
-        ActivityIndex::from_sessions(&sessions)
+        prepare(ActivityIndex::from_sessions(&sessions))
     } else {
-        load_all_activity(start_cutoff_day)
+        let (inputs, pricing, hit) = Inputs::discover(start_cutoff_day, prepare);
+        hit.unwrap_or_else(|| prepare(scan_activity(inputs, pricing)))
     };
-    (today, activity, t0.elapsed().as_secs_f64() * 1000.0)
+    (report, t0.elapsed().as_secs_f64() * 1000.0)
 }
 
-fn load_all_activity(start_cutoff_day: DayKey) -> ActivityIndex {
-    let (inputs, pricing, index) = Inputs::discover(start_cutoff_day);
-    if let Some(index) = index {
-        return index;
-    }
-
+fn scan_activity(inputs: Inputs, pricing: PricingCatalog) -> ActivityIndex {
+    let start_cutoff_day = inputs.cutoff;
     let mut cache = AppCache::load(inputs.pricing, inputs.tz);
     let (
         (pi_s, d_pi),
@@ -151,17 +151,20 @@ fn main() {
         }
     };
 
-    let (today, activity, load_ms) = load_activity(opts.sessions_dir.as_ref());
+    let (report, load_ms) = load_report(
+        opts.sessions_dir.as_ref(),
+        &opts.harness_filter,
+        opts.group_mode,
+    );
 
     let interactive =
         !opts.once && !opts.ascii && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
 
     if opts.ascii {
-        let ranges = build_ranges(&activity, today, &opts.harness_filter, opts.group_mode);
         let days = RANGE_DAYS[opts.range_idx];
         let metric = metric_from_idx(opts.mode_idx);
         let output = render_once::render_once_ascii(
-            &ranges[&days],
+            &report.ranges[&days],
             days,
             metric,
             &opts.harness_filter,
@@ -171,27 +174,8 @@ fn main() {
         return;
     }
 
-    if !interactive {
-        let (w, h) = snapshot_dimensions();
-        let output = tui::render_once_snapshot(
-            activity,
-            today,
-            opts.sessions_dir,
-            opts.range_idx,
-            opts.mode_idx,
-            opts.harness_filter,
-            opts.group_mode,
-            load_ms,
-            w,
-            h,
-        );
-        let _ = std::io::Write::write_all(&mut std::io::stdout(), output.as_bytes());
-        return;
-    }
-
     let app = tui::app::App::new(
-        activity,
-        today,
+        report,
         opts.sessions_dir,
         opts.range_idx,
         opts.mode_idx,
@@ -199,6 +183,13 @@ fn main() {
         opts.group_mode,
         load_ms,
     );
+    if !interactive {
+        let (w, h) = snapshot_dimensions();
+        let output = tui::render_once_snapshot(app, w, h);
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), output.as_bytes());
+        return;
+    }
+
     if let Err(e) = tui::run_interactive(app) {
         eprintln!("agent-breakdown-tui: {e}");
         std::process::exit(1);
