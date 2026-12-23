@@ -1,6 +1,6 @@
 namespace agent_breakdown_blood_tui
 
-@derive(std.Json)
+@derive(bind.Pack)
 pub struct CodexThreadRec {
     pub id: str
     pub created_ms: i64
@@ -10,7 +10,7 @@ pub struct CodexThreadRec {
     pub rollout_path: str
 }
 
-@derive(Copy, std.Json)
+@derive(Copy, bind.Pack)
 pub struct CodexTokenSplit {
     pub total_tokens: u64
     pub uncached: i64   // -1 means rollout scanned but no token_count found

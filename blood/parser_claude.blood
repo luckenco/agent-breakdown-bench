@@ -1,6 +1,6 @@
 namespace agent_breakdown_blood_tui
 
-@derive(std.Json)
+@derive(bind.Pack)
 pub struct ClaudeAssistantRec {
     pub msg_id: str
     pub day_num: i64
@@ -9,14 +9,14 @@ pub struct ClaudeAssistantRec {
     pub cost: f64
 }
 
-@derive(std.Json)
+@derive(bind.Pack)
 pub struct ClaudeUserRec {
     pub u_key: str
     pub day_num: i64
 }
 
 /// Per-file parsed Claude session with dedup keys preserved so cross-file dedup matches JS 100%.
-@derive(std.Json)
+@derive(bind.Pack)
 pub struct ClaudeParsedFile {
     pub valid: bool = false
     pub start_day_num: i64 = 0

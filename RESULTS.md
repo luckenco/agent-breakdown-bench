@@ -1,6 +1,6 @@
 # Benchmark & Hillclimb Results
 
-- **Updated**: `2026-12-23T20:04:53.201007+00:00`
+- **Updated**: `2026-12-23T20:21:39.840594+00:00`
 - **Score formula** (lower is better, scale-invariant geomean): `sqrt(cold_1y_ms * warm_1y_ascii_ms)`
 
 ## Scoreboard
@@ -14,7 +14,8 @@
 
 | Target | Rounds Run | Kept | API-eq Spend | LLM Time | Build Time | Bench Time | Total Tokens |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `rust` | 17 | 8 | $22.40 | 6712.9s | 1.0s | 152.6s | 13,696,531 |
+| `rust` | 21 | 8 | $25.00 | 7453.9s | 1.2s | 175.6s | 15,060,149 |
+| `blood` | 1 | 1 | $1.18 | 192.4s | 0.1s | 15.4s | 851,975 |
 
 ## Rust Hillclimb Rounds
 
@@ -37,3 +38,13 @@
 | 15 | KEEP | 81.57 | 463.7 ms | 14.3 ms | 14.8 M | $2.00 | $19.03 | Parallelized directory traversal and leaf-file stat validation within Pi, OMP, Claude, and Antigravity while preserving deterministic discovery order and duplicate precedence. |
 | 16 | KEEP | 77.65 | 481.4 ms | 12.5 ms | 14.0 M | $1.50 | $20.53 | Overlapped cached range aggregation with real leaf-file validation, discarding prepared reports whenever validation fails. |
 | 17 | KEEP | 68.51 | 471.5 ms | 9.9 ms | 14.5 M | $1.87 | $22.40 | Cache validated directory listings for Pi, OMP, and Claude while retaining real stat checks on every candidate leaf file. |
+| 18 | REVERT | 69.44 | 496.2 ms | 9.7 ms | 12.6 M | $0.91 | $23.31 | Cache ordered session paths and defer date filtering and deduplication until fresh leaf-stat validation detects a snapshot miss. |
+| 19 | REVERT | 69.23 | 482.2 ms | 9.9 ms | 14.0 M | $1.05 | $24.35 | Replace duplicate snapshot paths with ordered path fingerprints while retaining exact per-leaf stat stamps. |
+| 20 | REVERT | 68.09 | 455.7 ms | 10.2 ms | 15.2 M | $0.46 | $24.82 | Avoid copying complete JSONL lines by borrowing directly from plain and zstd read buffers, allocating scratch space only for split lines. |
+| 21 | NOOP | - | - | - | - | $0.18 | $25.00 | round 21 (exit 3) |
+
+## Blood Hillclimb Rounds
+
+| Round | Status | Score | Cold 1y | Warm 1y | wRSS | Round $ | Cum $ | Summary |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| 1 | KEEP | 224.60 | 1170.2 ms | 43.1 ms | 25.4 M | $1.18 | $1.18 | Replaced double-parsed JSON caching with checksummed binary bind.Pack serialization directly into the cache index, preserving leaf-file stat validation. |

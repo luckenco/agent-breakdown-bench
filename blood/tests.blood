@@ -469,10 +469,9 @@ test "Stage 1 pkg/tui TestApp smoke: draw, range/metric switch, drill-down, Esc 
 
 test "disk cache round-trips and invalidates on mtime, size, tz, or pricing signature changes" {
     provide { std.sys.MemFs } {
-        let cpath = "/cache/blood-cache.json"
+        let cpath = "/cache/blood-cache.bin"
         let idx = empty_cache_index("3600:10:", "100:200")
         idx.session_files.insert("/tmp/a.jsonl", CachedSessionFile {
-            path: "/tmp/a.jsonl",
             mtime_ns: 123456,
             size: 789,
             valid: true,
@@ -492,6 +491,15 @@ test "disk cache round-trips and invalidates on mtime, size, tz, or pricing sign
         assert bad_tz.session_files.is_empty()
         let bad_price = load_cache_index(cpath, "3600:10:", "999:200")
         assert bad_price.session_files.is_empty()
+
+        // Neither a truncated frame nor a bit flip inside a record may yield a cache hit.
+        let bytes = std.sys.Fs.read_regular_bounded(cpath, 4096)?
+        std.sys.Fs.write_atomic(cpath, bytes.view_range(0, bytes.len() - 1))?
+        assert load_cache_index(cpath, "3600:10:", "100:200").session_files.is_empty()
+        let data = bytes.slice_mut(0, bytes.len())
+        data[32] = data[32] ^ 1u8
+        std.sys.Fs.write_atomic(cpath, bytes.view_of())?
+        assert load_cache_index(cpath, "3600:10:", "100:200").session_files.is_empty()
 
         // File key comparison detects size or mtime changes
         let k1 = [CachedFileKey { path: "/tmp/a.jsonl", mtime_ns: 100, size: 50 }]

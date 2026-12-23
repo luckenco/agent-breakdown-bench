@@ -137,8 +137,7 @@ pub fn load_antigravity_cached(
             }
             match sess_opt {
                 .Some(s) => {
-                    cache.session_files.insert(fe.path.clone(), CachedSessionFile {
-                        path: fe.path,
+                    cache.session_files.insert(fe.path, CachedSessionFile {
                         mtime_ns: fe.mtime_ns,
                         size: fe.size,
                         valid: true,
@@ -146,8 +145,7 @@ pub fn load_antigravity_cached(
                     })
                 }
                 .None => {
-                    cache.session_files.insert(fe.path.clone(), CachedSessionFile {
-                        path: fe.path,
+                    cache.session_files.insert(fe.path, CachedSessionFile {
                         mtime_ns: fe.mtime_ns,
                         size: fe.size,
                         valid: false,
@@ -227,8 +225,7 @@ pub fn load_claude_cached(
                 failed_paths.insert(fe.path)
                 continue
             }
-            cache.claude_files.insert(fe.path.clone(), CachedClaudeFile {
-                path: fe.path,
+            cache.claude_files.insert(fe.path, CachedClaudeFile {
                 mtime_ns: fe.mtime_ns,
                 size: fe.size,
                 parsed: pf,
@@ -388,8 +385,7 @@ priv fn load_codex_cached(
                 }
             }
             splits_by_id.insert(tid, final_sp)
-            cache.rollout_splits.insert(fe.path.clone(), CachedRolloutSplit {
-                path: fe.path,
+            cache.rollout_splits.insert(fe.path, CachedRolloutSplit {
                 mtime_ns: fe.mtime_ns,
                 size: fe.size,
                 split: final_sp,

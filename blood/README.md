@@ -15,10 +15,10 @@ Built with Blood's first-party native TUI stack (**`pkg/tui`** + **`pkg/terminal
   - **Hamilton stacked share bar**: overflow-safe largest-remainder allocation with exact 128-bit integer group attribution, unified denominator including unattributed remainder, and display-width-safe legend (`+N more` / `+unattr`).
   - **Interactive breakdown table & modals**: keyboard + mouse wheel + click navigation, nested harness→model drill-down with `Esc` history stack, **Day Inspector** (`d` or click any heatmap cell / sparkline bar), **Model Detail** (with embedded daily trend sparkline), **Help** overlay (`?`), and live disk/cache refresh (`r`) preserving the selected calendar date across midnight rollovers.
 - **Fast CLI snapshot mode**: `--once` / `--ascii` (and automatic non-TTY piped fallback) prints a compact ANSI summary, heatmap, and breakdown table.
-- **6-harness data engine + v5 disk cache**:
+- **6-harness data engine + v6 disk cache**:
   - Parses Pi, Codex (`state_5.sqlite` + `.jsonl`/`.jsonl.zst` rollouts + prompt history), Antigravity (`~/.gemini/antigravity-cli/brain`), Claude Code, OMP, OpenCode (`opencode.db`), and `~/traces`.
   - Tiered API-equivalent cost estimation overlaid with `@earendil-works/pi-ai` pricing catalogs.
-  - Incremental mtime/size/timezone/pricing-invalidated cache stored at `~/.cache/agent-breakdown-blood-tui/cache-v1.json` (respects `XDG_CACHE_HOME`).
+  - Incremental binary cache at `~/.cache/agent-breakdown-blood-tui/cache-v1.bin` (respects `XDG_CACHE_HOME`). The first run rebuilds from source instead of using the old JSON cache. Changes to file mtimes, sizes, timezone, or pricing invalidate cached data.
 
 ## Build & Test
 
