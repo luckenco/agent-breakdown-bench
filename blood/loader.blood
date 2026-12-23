@@ -60,16 +60,42 @@ priv fn refresh_snapshot<T>(
     .Some(move records)
 }
 
+/// Give long streams a head start instead of leaving a whole batch of them
+/// on one worker at the end. Only the schedule is sorted, never the inputs.
+priv fn scan_largest_first<U: std.Portable>(
+    count: u64,
+    weight: |u64| -> u64 from {},
+    scan: |u64| -> U from {},
+) -> Vec<U> needs { std.tasks.Tasks } {
+    if count == 0 { return [] }
+    if count == 1 { return [scan(0)] }
+    let jobs: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count { jobs.push(i) }
+    jobs.sort_unstable_by { a, b => weight(b).cmp(weight(a)) }
+    let results = std.tasks.par_map_dynamic(jobs.view_of(), 1u64, scan)
+
+    // Each swap settles one result at its original index. Restore discovery
+    // order before cross-file deduplication and floating-point accumulation.
+    for i in 0..jobs.len() {
+        while jobs[i] != i {
+            let dest = jobs[i]
+            results.swap(i, dest)
+            jobs.swap(i, dest)
+        }
+    }
+    results
+}
+
 priv fn parse_pi_files(
     harness: str,
     files: [CachedFileKey],
     tz: time.TimeZone,
     pricing: PricingCatalog,
 ) -> (bool, Vec<SessionData>) needs { std.sys.Fs, std.tasks.Tasks } {
-    let results: Vec<(bool, PiParsedFile)> = std.tasks.par_map_dynamic(
-        files,
-        4u64,
-        { fe => parse_pi_file_events(harness, fe.path, tz, pricing) },
+    let results: Vec<(bool, PiParsedFile)> = scan_largest_first(
+        files.len,
+        { i => files[i].size },
+        { i => parse_pi_file_events(harness, files[i].path, tz, pricing) },
     )
     let all_ok = true
     let parsed: Vec<PiParsedFile> = Vec.with_capacity(results.len())
@@ -100,10 +126,11 @@ pub fn load_antigravity_cached(
 
     let failed_paths: Set<str> = Set.new()
     if !misses.is_empty() {
-        let parsed_misses: Vec<(CachedFileKey, bool, Option<SessionData>)> = std.tasks.par_map_dynamic(
-            misses.view_of(),
-            4u64,
-            { fe =>
+        let parsed_misses: Vec<(CachedFileKey, bool, Option<SessionData>)> = scan_largest_first(
+            misses.len(),
+            { i => misses[i].size },
+            { i =>
+                let fe = misses[i]
                 let (ok, res) = parse_antigravity_single_file(fe.path, tz, pricing)
                 (fe.clone(), ok, res)
             },
@@ -157,10 +184,10 @@ priv fn parse_claude_files(
     tz: time.TimeZone,
     pricing: PricingCatalog,
 ) -> (bool, Vec<SessionData>) needs { std.sys.Fs, std.tasks.Tasks } {
-    let results: Vec<(bool, ClaudeParsedFile)> = std.tasks.par_map_dynamic(
-        files,
-        4u64,
-        { fe => parse_claude_single_file(fe.path, tz, pricing) },
+    let results: Vec<(bool, ClaudeParsedFile)> = scan_largest_first(
+        files.len,
+        { i => files[i].size },
+        { i => parse_claude_single_file(files[i].path, tz, pricing) },
     )
     let all_ok = true
     let parsed: Vec<ClaudeParsedFile> = Vec.with_capacity(results.len())
@@ -250,10 +277,14 @@ priv fn refresh_codex_snapshot(
     }
     let (db_ok, threads) = read_codex_sqlite_threads(home)
     let (hist_ok, prompts) = read_codex_history_prompts(home)
-    let results: Vec<(bool, Option<CachedRollout>, Option<SessionData>)> = std.tasks.par_map_dynamic(
-        threads.values_view(),
-        4u64,
-        { th =>
+    // Rollout paths are resolved inside the worker. Use the DB token count
+    // as a work estimate without a separate pass over the filesystem.
+    let records = threads.values_view()
+    let results: Vec<(bool, Option<CachedRollout>, Option<SessionData>)> = scan_largest_first(
+        records.len,
+        { i => records[i].tokens_used },
+        { i =>
+            let th = records[i]
             let times = prompts.get_view_str(th.id)
             let end_ms = if th.updated_ms > th.created_ms { th.updated_ms } else { th.created_ms }
             if times is .None && ms_to_local_day_num(tz, end_ms) < start_cutoff_day {

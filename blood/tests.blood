@@ -101,6 +101,25 @@ test "Pi parser handles model_change, subagent residuals, and cross-file entry d
     assert std.f64.abs(sessions[1].days[0].total_cost - 0.50) < 1e-9
 }
 
+test "larger Pi files cannot claim an earlier file's duplicate entry" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("TZ", "UTC")
+        std.sys.Fs.make_dir_all("/sessions")?
+        let header = "{\"type\":\"session\",\"timestamp\":\"1970-01-01T00:00:00Z\"}\n"
+        let msg = "{\"type\":\"message\",\"timestamp\":\"1970-01-01T00:00:01Z\",\"id\":"
+        // Descending file sizes put b, c, a on the work queue.
+        std.sys.write_text("/sessions/a.jsonl", "${header}${msg}\"x\",\"usage\":{\"totalTokens\":7}}")?
+        std.sys.write_text("/sessions/b.jsonl", "${header}${msg}\"x\",\"usage\":{\"totalTokens\":9000}}")?
+        std.sys.write_text("/sessions/c.jsonl", "${header}${msg}\"y\",\"usage\":{\"totalTokens\":42}}")?
+        let ds = load_all_sessions(.Some("/sessions"), true)
+        assert ds.sessions.len() == 3
+        assert ds.sessions[0].days[0].tokens == 7
+        assert ds.sessions[1].days.is_empty()
+        assert ds.sessions[2].days[0].tokens == 42
+    }
+}
+
 test "Pi and OMP skip entire duplicate subagent spans but keep surrounding unkeyed activity" {
     let tz = time.TimeZone.utc()
     let cat = build_fallback_pricing()
