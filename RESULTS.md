@@ -1,6 +1,6 @@
 # Benchmark & Hillclimb Results
 
-- **Updated**: `2026-12-23T21:42:30.606580+00:00`
+- **Updated**: `2026-12-23T21:45:48.139525+00:00`
 - **Score formula** (lower is better, scale-invariant geomean): `sqrt(cold_1y_ms * warm_1y_ascii_ms)`
 
 ## Scoreboard
@@ -15,7 +15,7 @@
 | Target | Rounds Run | Kept | API-eq Spend | LLM Time | Build Time | Bench Time | Total Tokens |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `rust` | 21 | 8 | $25.00 | 7453.9s | 1.2s | 175.6s | 15,060,149 |
-| `blood` | 15 | 12 | $22.81 | 4910.9s | 1.2s | 138.0s | 19,002,333 |
+| `blood` | 16 | 13 | $23.88 | 5101.6s | 1.2s | 144.6s | 19,770,460 |
 
 ## Rust Hillclimb Rounds
 
@@ -62,3 +62,4 @@
 | 13 | KEEP | 72.53 | 437.6 ms | 12.0 ms | 16.9 M | $2.24 | $20.16 | Parallelized session-directory and pricing discovery with bounded worker-pool fan-out, preserving deterministic ordering and real leaf-file stat validation. |
 | 14 | REVERT | 71.93 | 439.0 ms | 11.8 ms | 17.8 M | $1.51 | $21.67 | Deferred pricing catalog JSON parsing until a harness cache miss, retaining full content-based pricing invalidation. |
 | 15 | KEEP | 69.86 | 397.3 ms | 12.3 ms | 17.0 M | $1.14 | $22.81 | Scheduled larger files first across parallel parsers, restoring discovery order before deduplication and aggregation. |
+| 16 | KEEP | 67.77 | 381.0 ms | 12.1 ms | 17.7 M | $1.07 | $23.88 | Parallelized binary cache decoding across independently framed harness snapshots and Codex rollouts while retaining whole-cache checksum and leaf-file validation. |

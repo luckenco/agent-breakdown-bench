@@ -32,29 +32,26 @@ priv fn discover_sessions(
 
 /// Keep the only copy of a complete snapshot in the index until it has been saved.
 /// Return partial results separately so an I/O failure can never persist them.
-priv fn refresh_snapshot<T>(
+priv fn refresh_snapshot(
     move discovery: (bool, Vec<CachedFileKey>),
-    mut deps: Vec<CachedFileKey>,
-    mut snapshot: Vec<T>,
+    mut snapshot: SessionSnapshot,
     mut dirty: bool,
-    build: |[CachedFileKey]| -> (bool, Vec<T>) from { build },
-) -> Option<Vec<T>> {
+    build: |[CachedFileKey]| -> (bool, Vec<SessionData>) from { build },
+) -> Option<Vec<SessionData>> {
     let (stat_ok, current) = move discovery
-    if stat_ok && file_keys_match(current.view_of(), deps.view_of())
-        && (!current.is_empty() || snapshot.is_empty()) {
+    if stat_ok && file_keys_match(current.view_of(), snapshot.deps.view_of())
+        && (!current.is_empty() || snapshot.sessions.is_empty()) {
         return .None
     }
 
     let (ok, records) = build(current.view_of())
     if stat_ok && ok {
-        deps = move current
-        snapshot = move records
+        snapshot = SessionSnapshot { deps: move current, sessions: move records }
         dirty = true
         return .None
     }
-    if !deps.is_empty() || !snapshot.is_empty() {
-        deps = []
-        snapshot = []
+    if !snapshot.deps.is_empty() || !snapshot.sessions.is_empty() {
+        snapshot = SessionSnapshot {}
         dirty = true
     }
     .Some(move records)
@@ -329,7 +326,7 @@ priv fn refresh_opencode_snapshot(
         "${traces}/opencode/opencode.sqlite-wal",
     ]
     refresh_snapshot(
-        stat_file_keys(watch), mut cache.opencode_deps, mut cache.opencode_sessions, mut cache.dirty,
+        stat_file_keys(watch), mut cache.opencode, mut cache.dirty,
     ) { _ => parse_opencode_harness(home, tz, pricing, start_cutoff_day) }
 }
 
@@ -390,15 +387,15 @@ pub fn load_all_sessions(
         }
 
         let partial_pi = refresh_snapshot(
-            std.tasks.Task.join_ok(move pi_walk), mut cache.pi_deps, mut cache.pi_sessions, mut cache.dirty,
+            std.tasks.Task.join_ok(move pi_walk), mut cache.pi, mut cache.dirty,
         ) { files => parse_pi_files("pi", files, tz, pricing) }
         let partial_omp = refresh_snapshot(
-            std.tasks.Task.join_ok(move omp_walk), mut cache.omp_deps, mut cache.omp_sessions, mut cache.dirty,
+            std.tasks.Task.join_ok(move omp_walk), mut cache.omp, mut cache.dirty,
         ) { files => parse_pi_files("omp", files, tz, pricing) }
         let (_, agy_files) = std.tasks.Task.join_ok(move agy_walk)
         let agy = load_antigravity_cached(agy_files.view_of(), tz, pricing, mut cache)
         let partial_claude = refresh_snapshot(
-            std.tasks.Task.join_ok(move claude_walk), mut cache.claude_deps, mut cache.claude_sessions, mut cache.dirty,
+            std.tasks.Task.join_ok(move claude_walk), mut cache.claude, mut cache.dirty,
         ) { files => parse_claude_files(files, tz, pricing) }
         let partial_oc = refresh_opencode_snapshot(home, tz, pricing, start_cutoff_day, mut cache)
 
@@ -416,11 +413,11 @@ pub fn load_all_sessions(
         if !no_cache {
             save_cache_index(cpath, cache)
         }
-        let pi = partial_pi.unwrap_or(move cache.pi_sessions)
+        let pi = partial_pi.unwrap_or(move cache.pi.sessions)
         let codex = partial_codex.unwrap_or(move cache.codex.sessions)
-        let claude = partial_claude.unwrap_or(move cache.claude_sessions)
-        let omp = partial_omp.unwrap_or(move cache.omp_sessions)
-        let opencode = partial_oc.unwrap_or(move cache.opencode_sessions)
+        let claude = partial_claude.unwrap_or(move cache.claude.sessions)
+        let omp = partial_omp.unwrap_or(move cache.omp.sessions)
+        let opencode = partial_oc.unwrap_or(move cache.opencode.sessions)
         (move pi, move omp, move codex, move agy, move claude, move opencode)
     }
 

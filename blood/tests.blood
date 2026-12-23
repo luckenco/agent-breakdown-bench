@@ -621,7 +621,7 @@ test "Stage 1 pkg/tui TestApp smoke: draw, range/metric switch, drill-down, Esc 
 }
 
 test "disk cache round-trips and invalidates on mtime, size, tz, or pricing signature changes" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         let cpath = "/cache/blood-cache.bin"
         let idx = empty_cache_index("3600:10:", "100:200")
         idx.session_files.insert("/tmp/a.jsonl", CachedSessionFile {
@@ -651,6 +651,17 @@ test "disk cache round-trips and invalidates on mtime, size, tz, or pricing sign
         assert load_cache_index(cpath, "3600:10:", "100:200").session_files.is_empty()
         let data = bytes.slice_mut(0, bytes.len())
         data[32] = data[32] ^ 1u8
+        std.sys.Fs.write_atomic(cpath, bytes.view_of())?
+        assert load_cache_index(cpath, "3600:10:", "100:200").session_files.is_empty()
+
+        // Even with a valid checksum, an unfinished final section invalidates
+        // earlier sections, including the Antigravity entry.
+        let end = bytes.len() - 8
+        let frame = bytes.slice_mut(0, bytes.len())
+        frame[32] = frame[32] ^ 1u8
+        frame[end - 1] = 0x80u8
+        let checksum = std.hash.wyhash(frame[..end], 0)
+        std.bytes.store_u64_le_slice(mut frame, end, checksum)
         std.sys.Fs.write_atomic(cpath, bytes.view_of())?
         assert load_cache_index(cpath, "3600:10:", "100:200").session_files.is_empty()
 
@@ -888,14 +899,14 @@ test "B4 regression: zstd stream exceeding aggregate output cap returns false" {
 }
 
 test "B5 regression: valid-header incomplete cache JSON is rejected instead of returning empty hit" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         let cpath = "/cache/incomplete.json"
         let _ = std.sys.Fs.make_dir_all("/cache") catch { std.sys.IoError { .. } => {} }
         // Header + pi_deps present, but pi_sessions omitted!
         let incomplete = "{\"version\":5,\"tz_sig\":\"0:0:\",\"pricing_sig\":\"1:2\",\"pi_deps\":[{\"path\":\"/p\",\"mtime_ns\":1,\"size\":2}]}"
         std.sys.Fs.write_atomic(cpath, incomplete)?
         let loaded = load_cache_index(cpath, "0:0:", "1:2")
-        assert loaded.pi_deps.is_empty()
+        assert loaded.pi.deps.is_empty()
     }
 }
 

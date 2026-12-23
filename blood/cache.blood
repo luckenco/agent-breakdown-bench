@@ -1,7 +1,7 @@
 namespace agent_breakdown_blood_tui
 
 // Pack is positional: bump this version for any change to the index or nested records.
-pub const CACHE_VERSION: u8 = 7
+pub const CACHE_VERSION: u8 = 8
 priv const CACHE_MAGIC: str = "ABBT"
 priv const CACHE_MAX_BYTES: u64 = 134_217_728
 
@@ -30,8 +30,7 @@ pub struct CachedRollout {
 }
 
 /// Kept together so the rollout worker can borrow the previous snapshot while
-/// the caller refreshes other harnesses. Field order preserves the v7 encoding.
-@derive(bind.Pack)
+/// the caller refreshes other harnesses.
 pub struct CodexSnapshot {
     pub deps: Vec<CachedFileKey> = []
     pub cutoff: Option<i64> = .None
@@ -40,38 +39,25 @@ pub struct CodexSnapshot {
 }
 
 @derive(bind.Pack)
+pub struct SessionSnapshot {
+    pub deps: Vec<CachedFileKey> = []
+    pub sessions: Vec<SessionData> = []
+}
+
 pub struct CacheIndex {
     pub tz_sig: str
     pub pricing_sig: str
-    pub session_files: Map<str, CachedSessionFile>
-    pub claude_deps: Vec<CachedFileKey>
-    pub claude_sessions: Vec<SessionData>
-    pub codex: CodexSnapshot
-    pub opencode_deps: Vec<CachedFileKey>
-    pub opencode_sessions: Vec<SessionData>
-    pub pi_deps: Vec<CachedFileKey>
-    pub pi_sessions: Vec<SessionData>
-    pub omp_deps: Vec<CachedFileKey>
-    pub omp_sessions: Vec<SessionData>
+    pub session_files: Map<str, CachedSessionFile> = Map.new()
+    pub claude: SessionSnapshot = SessionSnapshot {}
+    pub codex: CodexSnapshot = CodexSnapshot {}
+    pub opencode: SessionSnapshot = SessionSnapshot {}
+    pub pi: SessionSnapshot = SessionSnapshot {}
+    pub omp: SessionSnapshot = SessionSnapshot {}
     pub dirty: bool = false
 }
 
 pub fn empty_cache_index(tz_sig: str, pricing_sig: str) -> CacheIndex {
-    CacheIndex {
-        tz_sig: tz_sig.clone(),
-        pricing_sig: pricing_sig.clone(),
-        session_files: Map.new(),
-        claude_deps: [],
-        claude_sessions: [],
-        codex: CodexSnapshot {},
-        opencode_deps: [],
-        opencode_sessions: [],
-        pi_deps: [],
-        pi_sessions: [],
-        omp_deps: [],
-        omp_sessions: [],
-        dirty: false,
-    }
+    CacheIndex { tz_sig: tz_sig.clone(), pricing_sig: pricing_sig.clone() }
 }
 
 pub fn cache_file_path(home: str) -> str needs { std.sys.Env } {
@@ -110,7 +96,36 @@ pub fn file_keys_match(a: [CachedFileKey], b: [CachedFileKey]) -> bool {
     true
 }
 
-priv fn decode_cache(bytes: [u8]) -> CacheIndex fails { std.Malformed, bind.TooLarge } {
+/// Backfill each length in the final buffer. Readers can then lend disjoint
+/// slices to the worker pool without copying or walking any nested records.
+priv fn pack_section<T: bind.Pack>(value: T, mut out: buf<u8>) {
+    let at = out.len()
+    bind.put_le(mut out, 0, 8)
+    bind.Pack.pack(value, mut out)
+    let size = out.len() - at - 8
+    std.bytes.store_u64_le(mut out, at, size)
+}
+
+priv fn next_section(body: [u8], mut r: bind.Reader) -> [u8] from { body } fails { std.Malformed } {
+    let size = bind.get_le(body, mut r, 8)?
+    let start = r.at
+    if size > body.len - start { fail std.Malformed { at: start } }
+    r.at += size
+    body[start..r.at]
+}
+
+priv fn unpack_section<T: bind.Pack>(bytes: [u8]) -> T from {} fails { std.Malformed, bind.TooLarge } {
+    let r = bind.reader_with_limit(bytes, CACHE_MAX_BYTES)?
+    let value: T = bind.Pack.unpack(bytes, mut r)?
+    bind.finished(bytes, r)?
+    value
+}
+
+priv fn decode_cache(
+    bytes: [u8],
+    tz_sig: str,
+    pricing_sig: str,
+) -> CacheIndex needs { std.tasks.Tasks } fails { std.Malformed, bind.TooLarge } {
     // Check the entire frame before decoding: bit flips in packed numbers can be valid data.
     if bytes.len < 8 { fail std.Malformed { at: bytes.len } }
     let body = bytes[..bytes.len - 8]
@@ -119,28 +134,51 @@ priv fn decode_cache(bytes: [u8]) -> CacheIndex fails { std.Malformed, bind.TooL
     if std.hash.wyhash(body, 0) != std.bytes.load_u64_le(bytes, body.len) {
         fail std.Malformed { at: body.len }
     }
-    let idx: CacheIndex = bind.Pack.unpack(body, mut r)?
+    let tz: str = bind.Pack.unpack(body, mut r)?
+    let pricing: str = bind.Pack.unpack(body, mut r)?
+    if tz != tz_sig || pricing != pricing_sig { return empty_cache_index(tz_sig, pricing_sig) }
+
+    let deps: Vec<CachedFileKey> = bind.Pack.unpack(body, mut r)?
+    let cutoff: Option<i64> = bind.Pack.unpack(body, mut r)?
+    let rollout_bytes = next_section(body, mut r)?
+    let codex_bytes = next_section(body, mut r)?
+    let pi_bytes = next_section(body, mut r)?
+    let omp_bytes = next_section(body, mut r)?
+    let claude_bytes = next_section(body, mut r)?
+    let agy_bytes = next_section(body, mut r)?
+    let oc_bytes = next_section(body, mut r)?
     bind.finished(body, r)?
-    idx.dirty = false
-    idx
+
+    // A malformed section fails the entire frame, never a partial snapshot.
+    let (rollouts, sessions, pi, omp, claude, session_files, opencode) = all {
+        unpack_section<Vec<CachedRollout>>(rollout_bytes)?,
+        unpack_section<Vec<SessionData>>(codex_bytes)?,
+        unpack_section<SessionSnapshot>(pi_bytes)?,
+        unpack_section<SessionSnapshot>(omp_bytes)?,
+        unpack_section<SessionSnapshot>(claude_bytes)?,
+        unpack_section<Map<str, CachedSessionFile>>(agy_bytes)?,
+        unpack_section<SessionSnapshot>(oc_bytes)?,
+    }
+    CacheIndex {
+        tz_sig: move tz,
+        pricing_sig: move pricing,
+        codex: CodexSnapshot { deps, cutoff, rollouts, sessions },
+        pi, omp, claude, session_files, opencode,
+    }
 }
 
 pub fn load_cache_index(
     cache_path: str,
     tz_sig: str,
     pricing_sig: str,
-) -> CacheIndex needs { std.sys.Fs } {
+) -> CacheIndex needs { std.sys.Fs, std.tasks.Tasks } {
     let raw = std.sys.Fs.read_regular_bounded(cache_path, CACHE_MAX_BYTES) catch {
         std.sys.IoError { .. } => return empty_cache_index(tz_sig, pricing_sig)
     }
-    let idx = decode_cache(raw.view_of()) catch {
-        std.Malformed { .. } => return empty_cache_index(tz_sig, pricing_sig)
-        bind.TooLarge { .. } => return empty_cache_index(tz_sig, pricing_sig)
+    decode_cache(raw.view_of(), tz_sig, pricing_sig) catch {
+        std.Malformed { .. } => empty_cache_index(tz_sig, pricing_sig)
+        bind.TooLarge { .. } => empty_cache_index(tz_sig, pricing_sig)
     }
-    if idx.tz_sig != tz_sig || idx.pricing_sig != pricing_sig {
-        return empty_cache_index(tz_sig, pricing_sig)
-    }
-    idx
 }
 
 pub fn save_cache_index(cache_path: str, idx: CacheIndex) needs { std.sys.Fs } {
@@ -148,7 +186,17 @@ pub fn save_cache_index(cache_path: str, idx: CacheIndex) needs { std.sys.Fs } {
     let encoded = std.buf.new<u8>()
     encoded.push_str(CACHE_MAGIC)
     encoded.push(CACHE_VERSION)
-    bind.Pack.pack(idx, mut encoded)
+    bind.Pack.pack(idx.tz_sig, mut encoded)
+    bind.Pack.pack(idx.pricing_sig, mut encoded)
+    bind.Pack.pack(idx.codex.deps, mut encoded)
+    bind.Pack.pack(idx.codex.cutoff, mut encoded)
+    pack_section(idx.codex.rollouts, mut encoded)
+    pack_section(idx.codex.sessions, mut encoded)
+    pack_section(idx.pi, mut encoded)
+    pack_section(idx.omp, mut encoded)
+    pack_section(idx.claude, mut encoded)
+    pack_section(idx.session_files, mut encoded)
+    pack_section(idx.opencode, mut encoded)
     let checksum = std.hash.wyhash(encoded.view_of(), 0)
     bind.put_le(mut encoded, checksum, 8)
     let parent_opt: Option<str> = try { .Some(std.path.parent(cache_path)?) } catch { std.NotFound => .None }
