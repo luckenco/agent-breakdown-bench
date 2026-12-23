@@ -1,6 +1,6 @@
 # Benchmark & Hillclimb Results
 
-- **Updated**: `2026-12-23T21:45:48.139525+00:00`
+- **Updated**: `2026-12-23T21:54:31.357617+00:00`
 - **Score formula** (lower is better, scale-invariant geomean): `sqrt(cold_1y_ms * warm_1y_ascii_ms)`
 
 ## Scoreboard
@@ -9,13 +9,15 @@
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Baseline | `rust` | 161.19 | 563.7 ms | 642.6 ms | 45.9 ms | 46.1 ms | 46.3 ms | 353.9 MiB | 70.0 MiB | 14.50 MiB | 3.61 MiB |
 | Baseline | `blood` | 254.12 | 1196.8 ms | 1185.4 ms | 54.6 ms | 54.0 ms | 53.7 ms | 457.8 MiB | 30.0 MiB | 4.95 MiB | 4.64 MiB |
+| Final | `rust` | 68.92 | 472.8 ms | 454.6 ms | 9.9 ms | 10.1 ms | 10.5 ms | 355.3 MiB | 13.8 MiB | 16.24 MiB | 3.88 MiB |
+| Final | `blood` | 69.14 | 388.2 ms | 390.2 ms | 11.8 ms | 12.3 ms | 11.8 ms | 415.4 MiB | 17.8 MiB | 1.60 MiB | 4.54 MiB |
 
 ## Spend & Velocity Breakdown
 
 | Target | Rounds Run | Kept | API-eq Spend | LLM Time | Build Time | Bench Time | Total Tokens |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `rust` | 21 | 8 | $25.00 | 7453.9s | 1.2s | 175.6s | 15,060,149 |
-| `blood` | 16 | 13 | $23.88 | 5101.6s | 1.2s | 144.6s | 19,770,460 |
+| `blood` | 18 | 13 | $24.98 | 5329.5s | 1.4s | 157.9s | 20,425,938 |
 
 ## Rust Hillclimb Rounds
 
@@ -63,3 +65,5 @@
 | 14 | REVERT | 71.93 | 439.0 ms | 11.8 ms | 17.8 M | $1.51 | $21.67 | Deferred pricing catalog JSON parsing until a harness cache miss, retaining full content-based pricing invalidation. |
 | 15 | KEEP | 69.86 | 397.3 ms | 12.3 ms | 17.0 M | $1.14 | $22.81 | Scheduled larger files first across parallel parsers, restoring discovery order before deduplication and aggregation. |
 | 16 | KEEP | 67.77 | 381.0 ms | 12.1 ms | 17.7 M | $1.07 | $23.88 | Parallelized binary cache decoding across independently framed harness snapshots and Codex rollouts while retaining whole-cache checksum and leaf-file validation. |
+| 17 | REVERT | 66.78 | 374.8 ms | 11.9 ms | 17.4 M | $0.46 | $24.34 | Reused the most recently inserted aggregation key and borrowed map lookups to avoid repeated hashing and key cloning. |
+| 18 | REVERT | 67.25 | 376.3 ms | 12.0 ms | 18.0 M | $0.64 | $24.98 | Batch harness aggregation into day-indexed counters, eliminating repeated string-map updates before rendering. |
