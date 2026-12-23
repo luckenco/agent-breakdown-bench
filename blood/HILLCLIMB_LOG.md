@@ -9,3 +9,5 @@
 - **R6 REVERT** ($1.02, 264.8s): Added tail-first scanning for plain Codex rollouts, preserving bounded streaming fallback and full zstd validation. — score 101.45 vs best 102.08 (<1.5% geomean improvement)
 - **R7 KEEP** ($1.68, 435.2s): Cached merged Claude and Codex session snapshots to eliminate warm event replay while retaining real leaf-file stat validation. | score 102.08->93.53, cold1y 592.6->586.4ms, warm1y 17.6->14.9ms, wRSS 15.1MiB
 - **R8 KEEP** ($0.88, 165.1s): Aggregate only the requested date range for CLI snapshots while retaining all four ranges for the interactive TUI. | score 93.53->91.33, cold1y 586.4->577.2ms, warm1y 14.9->14.4ms, wRSS 15.1MiB
+- **R9 REVERT** ($1.08, 296.2s): Overlapped cache decoding and Codex leaf-file validation with pricing catalog loading while preserving signature-based invalidation. — score 92.30 vs best 91.33 (<1.5% geomean improvement)
+- **R10 KEEP** ($1.81, 322.9s): Replaced repeated nested Pi/OMP JSON scans with single-pass pull parsing while preserving strict validation and cross-file deduplication. | score 91.33->88.35, cold1y 577.2->542.1ms, warm1y 14.4->14.4ms, wRSS 15.0MiB

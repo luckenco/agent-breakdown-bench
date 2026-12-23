@@ -101,6 +101,25 @@ test "Pi parser handles model_change, subagent residuals, and cross-file entry d
     assert std.f64.abs(sessions[1].days[0].total_cost - 0.50) < 1e-9
 }
 
+test "Pi and OMP consume nested message fields in order and reject malformed skipped values" {
+    let doc = """
+        {"type":"session","timestamp":"2026-12-20T10:00:00Z"}
+        {"type":"message","message":{"usage":{"input":999},"content":[{"text":"bad"},]}}
+        {"type":"message","message":{"usage":{"tokens":{"total":999,"extra":01}}}}
+        {"type":"message","message":{"usage":{"cost":{"total":999,"extra":false,}}}}
+        {"type":"message","message":{"content":[{"text":"ignored"}],"\\u0075sage":{"tokens":{"extra":{},"total_tokens":"45"},"cost":{"total":"0.5","other":null}},"model":"test","provider":"local"}}
+        {"type":"message","message":{"role":{},"timestamp":null,"usage":{"input":1e999,"output":"7","cacheRead":3,"cost":0.25}}}
+        """
+    let tz = time.TimeZone.utc()
+    let cat = build_fallback_pricing()
+    for harness in ["pi", "omp"] {
+        let .Some(s) = parse_pi_bytes(harness, "sample.jsonl", doc, tz, cat) else { assert false; return }
+        assert s.days.len() == 1 && s.days[0].messages == 2
+        assert s.days[0].tokens == 55 && s.days[0].total_cost == 0.75
+        assert s.days[0].by_model[0].model == "local/test"
+    }
+}
+
 test "Antigravity parser computes uncached + cache_read + output tokens and fallback model" {
     let tz = time.TimeZone.utc()
     let cat = build_fallback_pricing()

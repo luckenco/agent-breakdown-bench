@@ -1,6 +1,6 @@
 # Benchmark & Hillclimb Results
 
-- **Updated**: `2026-12-23T20:56:03.790981+00:00`
+- **Updated**: `2026-12-23T21:06:41.826912+00:00`
 - **Score formula** (lower is better, scale-invariant geomean): `sqrt(cold_1y_ms * warm_1y_ascii_ms)`
 
 ## Scoreboard
@@ -15,7 +15,7 @@
 | Target | Rounds Run | Kept | API-eq Spend | LLM Time | Build Time | Bench Time | Total Tokens |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `rust` | 21 | 8 | $25.00 | 7453.9s | 1.2s | 175.6s | 15,060,149 |
-| `blood` | 8 | 7 | $10.33 | 2181.8s | 0.6s | 86.0s | 7,554,022 |
+| `blood` | 10 | 8 | $13.22 | 2801.0s | 0.8s | 102.4s | 9,852,484 |
 
 ## Rust Hillclimb Rounds
 
@@ -55,3 +55,5 @@
 | 6 | REVERT | 101.45 | 579.6 ms | 17.8 ms | 24.3 M | $1.02 | $7.77 | Added tail-first scanning for plain Codex rollouts, preserving bounded streaming fallback and full zstd validation. |
 | 7 | KEEP | 93.53 | 586.4 ms | 14.9 ms | 15.1 M | $1.68 | $9.45 | Cached merged Claude and Codex session snapshots to eliminate warm event replay while retaining real leaf-file stat validation. |
 | 8 | KEEP | 91.33 | 577.2 ms | 14.4 ms | 15.1 M | $0.88 | $10.33 | Aggregate only the requested date range for CLI snapshots while retaining all four ranges for the interactive TUI. |
+| 9 | REVERT | 92.30 | 582.2 ms | 14.6 ms | 15.3 M | $1.08 | $11.41 | Overlapped cache decoding and Codex leaf-file validation with pricing catalog loading while preserving signature-based invalidation. |
+| 10 | KEEP | 88.35 | 542.1 ms | 14.4 ms | 15.0 M | $1.81 | $13.22 | Replaced repeated nested Pi/OMP JSON scans with single-pass pull parsing while preserving strict validation and cross-file deduplication. |

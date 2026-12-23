@@ -280,24 +280,6 @@ pub fn cursor_opt_str(c: std.json.Cursor) -> Option<str> {
     .Some(s)
 }
 
-/// Extract a timestamp in Unix ms from a JSON cursor (handles numeric ms or ISO string in `tz`).
-pub fn cursor_timestamp_ms(c: std.json.Cursor, tz: time.TimeZone) -> Option<i64> {
-    let k = c.kind() catch { std.json.Bad { .. } => return .None }
-    match k {
-        .Number => {
-            let v = c.as_f64() catch { std.json.Bad { .. } => return .None }
-            if !std.f64.is_finite(v) { return .None }
-            if v < -8_000_000_000_000.0 || v > 8_000_000_000_000.0 { return .None }
-            .Some(v.to_i64())
-        }
-        .Str => {
-            let s = c.as_str() catch { std.json.Bad { .. } => return .None }
-            parse_iso_to_ms_in_tz(s, tz)
-        }
-        _ => .None
-    }
-}
-
 /// Return byte range `[start, end)` of next non-empty line in `data` starting at `pos`, updating `pos`.
 @derive(Copy)
 pub struct LineSpan {

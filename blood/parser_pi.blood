@@ -11,10 +11,52 @@ priv struct PiUsageInfo {
     pub recorded_cost: f64 = 0.0
 }
 
-priv fn parse_pi_usage(c: std.json.Cursor) -> PiUsageInfo {
+priv fn read_pi_string(mut p: std.json.Pull) -> Option<str> fails { std.json.Bad } {
+    if p.peek_kind()? is .Str { return .Some(p.read_str()?) }
+    p.skip_value()?
+    .None
+}
+
+/// A syntactically valid number outside f64 range is a missing metric, not a bad line.
+/// On conversion failure skip_value still requires the complete JSON token to be valid.
+priv fn read_pi_number(mut p: std.json.Pull) -> Option<f64> fails { std.json.Bad } {
+    let n = p.read_f64() catch {
+        std.json.Bad { .. } => {
+            p.skip_value()?
+            return .None
+        }
+    }
+    .Some(n)
+}
+
+priv fn read_pi_positive(mut p: std.json.Pull) -> f64 fails { std.json.Bad } {
+    let n = match p.peek_kind()? {
+        .Number => read_pi_number(mut p)? ?? 0.0
+        .Str => {
+            let s = p.read_str()?
+            std.num.parse_f64(s.trim()) catch { std.Malformed => 0.0 }
+        }
+        _ => { p.skip_value()?; return 0.0 }
+    }
+    if std.f64.is_finite(n) && n > 0.0 { n } else { 0.0 }
+}
+
+priv fn read_pi_timestamp(mut p: std.json.Pull, tz: time.TimeZone) -> (Option<str>, Option<i64>) fails { std.json.Bad } {
+    if p.peek_kind()? is .Number {
+        if read_pi_number(mut p)? is .Some(n) && n >= -8_000_000_000_000.0 && n <= 8_000_000_000_000.0 {
+            return (.None, .Some(n.to_i64()))
+        }
+        return (.None, .None)
+    }
+    let .Some(s) = read_pi_string(mut p)? else { return (.None, .None) }
+    let ms = parse_iso_to_ms_in_tz(s, tz)
+    (.Some(move s), ms)
+}
+
+priv fn read_pi_usage(mut p: std.json.Pull) -> PiUsageInfo fails { std.json.Bad } {
     let info = PiUsageInfo {}
-    let k = c.kind() catch { std.json.Bad { .. } => return info }
-    if !(k is .Object) { return info }
+    if !(p.peek_kind()? is .Object) { p.skip_value()?; return info }
+    p.enter_object()?
     info.has_usage = true
 
     let tot_total_tokens: f64 = 0.0
@@ -41,68 +83,71 @@ priv fn parse_pi_usage(c: std.json.Cursor) -> PiUsageInfo {
     let cost_direct: f64 = 0.0
     let cost_obj_total: f64 = 0.0
 
-    let cur = c
-    while (cur.next_field() catch { std.json.Bad { .. } => .None }) is .Some(f) {
-        if json_key_eq(f.key_raw, "totalTokens") {
-            tot_total_tokens = cursor_positive_num(f.value)
-        } else if json_key_eq(f.key_raw, "total_tokens") {
-            tot_total_tokens_sn = cursor_positive_num(f.value)
-        } else if json_key_eq(f.key_raw, "tokens") {
-            let tk = f.value.kind() catch { std.json.Bad { .. } => .Null }
-            if tk is .Object {
-                let tc = f.value
-                while (tc.next_field() catch { std.json.Bad { .. } => .None }) is .Some(tf) {
-                    if json_key_eq(tf.key_raw, "total") {
-                        tot_tokens_obj_total = cursor_positive_num(tf.value)
-                    } else if json_key_eq(tf.key_raw, "totalTokens") {
-                        tot_tokens_obj_tt = cursor_positive_num(tf.value)
-                    } else if json_key_eq(tf.key_raw, "total_tokens") {
-                        tot_tokens_obj_tt_sn = cursor_positive_num(tf.value)
+    while p.next_field_key()? is .Some(key) {
+        if json_key_eq(key, "totalTokens") {
+            tot_total_tokens = read_pi_positive(mut p)?
+        } else if json_key_eq(key, "total_tokens") {
+            tot_total_tokens_sn = read_pi_positive(mut p)?
+        } else if json_key_eq(key, "tokens") {
+            if p.peek_kind()? is .Object {
+                p.enter_object()?
+                while p.next_field_key()? is .Some(tk) {
+                    if json_key_eq(tk, "total") {
+                        tot_tokens_obj_total = read_pi_positive(mut p)?
+                    } else if json_key_eq(tk, "totalTokens") {
+                        tot_tokens_obj_tt = read_pi_positive(mut p)?
+                    } else if json_key_eq(tk, "total_tokens") {
+                        tot_tokens_obj_tt_sn = read_pi_positive(mut p)?
+                    } else {
+                        p.skip_value()?
                     }
                 }
             } else {
-                tot_tokens_num = cursor_positive_num(f.value)
+                tot_tokens_num = read_pi_positive(mut p)?
             }
-        } else if json_key_eq(f.key_raw, "tokenCount") {
-            tot_token_count = cursor_positive_num(f.value)
-        } else if json_key_eq(f.key_raw, "token_count") {
-            tot_token_count_sn = cursor_positive_num(f.value)
-        } else if json_key_eq(f.key_raw, "input") {
-            in_input = cursor_positive_num(f.value)
-        } else if json_key_eq(f.key_raw, "promptTokens") {
-            in_pt = cursor_positive_num(f.value)
-        } else if json_key_eq(f.key_raw, "prompt_tokens") {
-            in_pt_sn = cursor_positive_num(f.value)
-        } else if json_key_eq(f.key_raw, "inputTokens") {
-            in_it = cursor_positive_num(f.value)
-        } else if json_key_eq(f.key_raw, "input_tokens") {
-            in_it_sn = cursor_positive_num(f.value)
-        } else if json_key_eq(f.key_raw, "output") {
-            out_output = cursor_positive_num(f.value)
-        } else if json_key_eq(f.key_raw, "completionTokens") {
-            out_ct = cursor_positive_num(f.value)
-        } else if json_key_eq(f.key_raw, "completion_tokens") {
-            out_ct_sn = cursor_positive_num(f.value)
-        } else if json_key_eq(f.key_raw, "outputTokens") {
-            out_ot = cursor_positive_num(f.value)
-        } else if json_key_eq(f.key_raw, "output_tokens") {
-            out_ot_sn = cursor_positive_num(f.value)
-        } else if json_key_eq(f.key_raw, "cacheRead") {
-            info.cache_read = cursor_positive_num(f.value)
-        } else if json_key_eq(f.key_raw, "cacheWrite") {
-            info.cache_write = cursor_positive_num(f.value)
-        } else if json_key_eq(f.key_raw, "cost") {
-            let ck = f.value.kind() catch { std.json.Bad { .. } => .Null }
-            if ck is .Object {
-                let cc = f.value
-                while (cc.next_field() catch { std.json.Bad { .. } => .None }) is .Some(cf) {
-                    if json_key_eq(cf.key_raw, "total") {
-                        cost_obj_total = cursor_positive_num(cf.value)
+        } else if json_key_eq(key, "tokenCount") {
+            tot_token_count = read_pi_positive(mut p)?
+        } else if json_key_eq(key, "token_count") {
+            tot_token_count_sn = read_pi_positive(mut p)?
+        } else if json_key_eq(key, "input") {
+            in_input = read_pi_positive(mut p)?
+        } else if json_key_eq(key, "promptTokens") {
+            in_pt = read_pi_positive(mut p)?
+        } else if json_key_eq(key, "prompt_tokens") {
+            in_pt_sn = read_pi_positive(mut p)?
+        } else if json_key_eq(key, "inputTokens") {
+            in_it = read_pi_positive(mut p)?
+        } else if json_key_eq(key, "input_tokens") {
+            in_it_sn = read_pi_positive(mut p)?
+        } else if json_key_eq(key, "output") {
+            out_output = read_pi_positive(mut p)?
+        } else if json_key_eq(key, "completionTokens") {
+            out_ct = read_pi_positive(mut p)?
+        } else if json_key_eq(key, "completion_tokens") {
+            out_ct_sn = read_pi_positive(mut p)?
+        } else if json_key_eq(key, "outputTokens") {
+            out_ot = read_pi_positive(mut p)?
+        } else if json_key_eq(key, "output_tokens") {
+            out_ot_sn = read_pi_positive(mut p)?
+        } else if json_key_eq(key, "cacheRead") {
+            info.cache_read = read_pi_positive(mut p)?
+        } else if json_key_eq(key, "cacheWrite") {
+            info.cache_write = read_pi_positive(mut p)?
+        } else if json_key_eq(key, "cost") {
+            if p.peek_kind()? is .Object {
+                p.enter_object()?
+                while p.next_field_key()? is .Some(ck) {
+                    if json_key_eq(ck, "total") {
+                        cost_obj_total = read_pi_positive(mut p)?
+                    } else {
+                        p.skip_value()?
                     }
                 }
             } else {
-                cost_direct = cursor_positive_num(f.value)
+                cost_direct = read_pi_positive(mut p)?
             }
+        } else {
+            p.skip_value()?
         }
     }
 
@@ -171,54 +216,66 @@ priv struct PiObjFields {
     pub has_details: bool = false
 }
 
-priv fn parse_pi_obj_fields(c: std.json.Cursor, tz: time.TimeZone) -> Option<PiObjFields> {
-    let out = PiObjFields {}
-    let valid = visit_json_fields(c) { f =>
-        if json_key_eq(f.key_raw, "type") {
-            out.entry_type = cursor_opt_str(f.value)
-        } else if json_key_eq(f.key_raw, "id") {
-            out.id_str = cursor_opt_str(f.value)
-        } else if json_key_eq(f.key_raw, "timestamp") {
-            out.ts_str = cursor_opt_str(f.value)
-            out.ts_ms = cursor_timestamp_ms(f.value, tz)
-        } else if json_key_eq(f.key_raw, "provider") {
-            out.provider = cursor_opt_str(f.value)
-        } else if json_key_eq(f.key_raw, "model") {
-            out.model = cursor_opt_str(f.value)
-        } else if json_key_eq(f.key_raw, "modelId") {
-            out.model_id = cursor_opt_str(f.value)
-        } else if json_key_eq(f.key_raw, "usage") {
-            out.usage = parse_pi_usage(f.value)
-        } else if json_key_eq(f.key_raw, "message") {
-            let mk = f.value.kind() catch { std.json.Bad { .. } => .Null }
-            if mk is .Object {
-                let mc = f.value
-                while (mc.next_field() catch { std.json.Bad { .. } => .None }) is .Some(mf) {
-                    if json_key_eq(mf.key_raw, "role") {
-                        out.msg_role = cursor_opt_str(mf.value)
-                    } else if json_key_eq(mf.key_raw, "toolName") {
-                        out.msg_tool_name = cursor_opt_str(mf.value)
-                    } else if json_key_eq(mf.key_raw, "timestamp") {
-                        out.msg_ts_ms = cursor_timestamp_ms(mf.value, tz)
-                    } else if json_key_eq(mf.key_raw, "provider") {
-                        out.msg_provider = cursor_opt_str(mf.value)
-                    } else if json_key_eq(mf.key_raw, "model") {
-                        out.msg_model = cursor_opt_str(mf.value)
-                    } else if json_key_eq(mf.key_raw, "modelId") {
-                        out.msg_model_id = cursor_opt_str(mf.value)
-                    } else if json_key_eq(mf.key_raw, "usage") {
-                        out.msg_usage = parse_pi_usage(mf.value)
-                    } else if json_key_eq(mf.key_raw, "details") {
-                        let dk = mf.value.kind() catch { std.json.Bad { .. } => .Null }
-                        if dk is .Object {
-                            out.has_details = true
-                        }
-                    }
-                }
-            }
+priv fn read_pi_message(mut p: std.json.Pull, tz: time.TimeZone, mut out: PiObjFields) fails { std.json.Bad } {
+    if !(p.peek_kind()? is .Object) { p.skip_value()?; return }
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if json_key_eq(key, "role") {
+            out.msg_role = read_pi_string(mut p)?
+        } else if json_key_eq(key, "toolName") {
+            out.msg_tool_name = read_pi_string(mut p)?
+        } else if json_key_eq(key, "timestamp") {
+            let (_, ms) = read_pi_timestamp(mut p, tz)?
+            out.msg_ts_ms = ms
+        } else if json_key_eq(key, "provider") {
+            out.msg_provider = read_pi_string(mut p)?
+        } else if json_key_eq(key, "model") {
+            out.msg_model = read_pi_string(mut p)?
+        } else if json_key_eq(key, "modelId") {
+            out.msg_model_id = read_pi_string(mut p)?
+        } else if json_key_eq(key, "usage") {
+            out.msg_usage = read_pi_usage(mut p)?
+        } else {
+            if json_key_eq(key, "details") && p.peek_kind()? is .Object { out.has_details = true }
+            p.skip_value()?
         }
     }
-    if valid { .Some(move out) } else { .None }
+}
+
+/// Enter message and usage directly: bounding them first would walk large content
+/// and tool results twice. Even ignored fields are validated before committing a line.
+priv fn read_pi_fields(mut p: std.json.Pull, tz: time.TimeZone, mut out: PiObjFields) fails { std.json.Bad } {
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        if json_key_eq(key, "type") {
+            out.entry_type = read_pi_string(mut p)?
+        } else if json_key_eq(key, "id") {
+            out.id_str = read_pi_string(mut p)?
+        } else if json_key_eq(key, "timestamp") {
+            let (text, ms) = read_pi_timestamp(mut p, tz)?
+            out.ts_str = move text
+            out.ts_ms = ms
+        } else if json_key_eq(key, "provider") {
+            out.provider = read_pi_string(mut p)?
+        } else if json_key_eq(key, "model") {
+            out.model = read_pi_string(mut p)?
+        } else if json_key_eq(key, "modelId") {
+            out.model_id = read_pi_string(mut p)?
+        } else if json_key_eq(key, "usage") {
+            out.usage = read_pi_usage(mut p)?
+        } else if json_key_eq(key, "message") {
+            read_pi_message(mut p, tz, mut out)?
+        } else {
+            p.skip_value()?
+        }
+    }
+}
+
+priv fn parse_pi_obj_fields(c: std.json.Cursor, tz: time.TimeZone) -> Option<PiObjFields> {
+    let p = c.to_pull() catch { std.json.Bad { .. } => return .None }
+    let out = PiObjFields {}
+    read_pi_fields(mut p, tz, mut out) catch { std.json.Bad { .. } => return .None }
+    if p.at_end() { .Some(move out) } else { .None }
 }
 
 priv fn effective_provider(f: PiObjFields) -> Option<str> {
@@ -355,16 +412,8 @@ priv fn process_pi_line(
     let obj = std.json.Cursor.new(line)
     let .Some(f) = parse_pi_obj_fields(obj, tz) else { return }
 
-    if started_ms is .None {
-        if f.entry_type is .Some(t) && t == "session" {
-            if f.ts_str is .Some(ts) {
-                if parse_iso_to_ms_in_tz(ts, tz) is .Some(ms) {
-                    started_ms = .Some(ms)
-                }
-            }
-            return
-        }
-    } else if f.entry_type is .Some(t) && t == "session" {
+    if f.entry_type is .Some(t) && t == "session" {
+        if started_ms is .None && f.ts_str is .Some(_) { started_ms = f.ts_ms }
         return
     }
 
