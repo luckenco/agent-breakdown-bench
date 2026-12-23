@@ -230,9 +230,13 @@ test "malformed JSON lines and trailing garbage are rejected completely without 
     let cat = build_fallback_pricing()
 
     // Truncated object, syntax error after valid fields, and trailing garbage
-    assert parse_strict_json_object("{") is .None
-    assert parse_strict_json_object("{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-21T08:00:00Z\"") is .None
-    assert parse_strict_json_object("{\"type\":\"USER_INPUT\"} trailing") is .None
+    let accepted: u64 = 0
+    with_strict_json_object("{") { _ => accepted += 1 }
+    with_strict_json_object("{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-21T08:00:00Z\"") { _ => accepted += 1 }
+    with_strict_json_object("{\"type\":\"USER_INPUT\"} trailing") { _ => accepted += 1 }
+    assert accepted == 0
+    with_strict_json_object(" \t{\"type\":\"USER_INPUT\"} \r") { _ => accepted += 1 }
+    assert accepted == 1
 
     // Antigravity: malformed lines contribute 0 turns, only the valid line counts
     let agy_lines: Vec<str> = [
@@ -248,6 +252,24 @@ test "malformed JSON lines and trailing garbage are rejected completely without 
     assert s.days.len() == 1
     assert s.days[0].messages == 1
     assert s.days[0].tokens == 150
+
+    // A bad suffix must not commit a message or reserve its identity before a valid retry.
+    let pi_doc = """
+        {"type":"session","timestamp":"2026-12-20T10:00:00Z"}
+        {"type":"message","id":"a","timestamp":"2026-12-20T10:01:00Z","usage":{"totalTokens":999},"bad":[1,]}
+        {"type":"message","id":"a","timestamp":"2026-12-20T10:01:00Z","usage":{"totalTokens":12}}
+        {"type":"message","usage":{"totalTokens":888}} {}
+        """
+    let .Some(pi) = parse_pi_bytes("omp", "a.jsonl", pi_doc, tz, cat) else { assert false; return }
+    assert pi.days[0].messages == 1 && pi.days[0].tokens == 12
+
+    let claude_doc = """
+        {"type":"user","uuid":"u","timestamp":"2026-12-19T10:00:00Z","message":{"content":"ignore"}} junk
+        {"type":"user","uuid":"v","timestamp":"2026-12-20T10:00:00Z","message":{"content":"count"}}
+        """
+    let claude = parse_claude_bytes("s", claude_doc, tz, cat)
+    assert claude.users.len() == 1 && claude.users[0].u_key == "v"
+    assert day_num_to_key(claude.start_day_num) == "2026-12-20"
 
     // Codex: string total_tokens rejected; malformed line rejected
     let codex_bad = "{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":\"50000\",\"input_tokens\":50000}}}}\n{\"payload\":{\"info\":{\"total_token_usage\":{\"total_tokens\":99999\n"

@@ -1,6 +1,6 @@
 # Benchmark & Hillclimb Results
 
-- **Updated**: `2026-12-23T20:35:13.659255+00:00`
+- **Updated**: `2026-12-23T20:41:11.248864+00:00`
 - **Score formula** (lower is better, scale-invariant geomean): `sqrt(cold_1y_ms * warm_1y_ascii_ms)`
 
 ## Scoreboard
@@ -15,7 +15,7 @@
 | Target | Rounds Run | Kept | API-eq Spend | LLM Time | Build Time | Bench Time | Total Tokens |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `rust` | 21 | 8 | $25.00 | 7453.9s | 1.2s | 175.6s | 15,060,149 |
-| `blood` | 4 | 4 | $5.09 | 968.1s | 0.3s | 52.0s | 3,809,380 |
+| `blood` | 5 | 5 | $6.75 | 1316.7s | 0.4s | 60.6s | 5,108,381 |
 
 ## Rust Hillclimb Rounds
 
@@ -51,3 +51,4 @@
 | 2 | KEEP | 151.57 | 1126.3 ms | 20.4 ms | 28.7 M | $1.25 | $2.43 | Parallelized cross-harness leaf-file discovery and Codex rollout stat validation while preserving deterministic ordering and cache invalidation. |
 | 3 | KEEP | 137.41 | 1067.3 ms | 17.7 ms | 24.6 M | $1.55 | $3.97 | Eliminated redundant deep clones across parsing, cache loading, session assembly, and aggregation using ownership transfers and borrowed views. |
 | 4 | KEEP | 106.67 | 646.7 ms | 17.6 ms | 24.7 M | $1.12 | $5.09 | Replaced scalar JSONL newline and Codex token-usage searches with vectorized byte scans, preserving Unicode-escaped keys and streaming boundaries. |
+| 5 | KEEP | 102.08 | 592.6 ms | 17.6 ms | 24.5 M | $1.66 | $6.75 | Fused strict JSON validation with field extraction and reused validated cursors to eliminate redundant parsing. |

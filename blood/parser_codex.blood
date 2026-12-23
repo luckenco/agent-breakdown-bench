@@ -129,6 +129,31 @@ priv struct CodexPromptRec {
     ms: i64
 }
 
+priv fn parse_codex_prompt(line: [u8]) -> Option<CodexPromptRec> {
+    let sid_opt: Option<str> = .None
+    let ts_opt: Option<f64> = .None
+    let valid = visit_json_fields(std.json.Cursor.new(line)) { f =>
+        if json_key_eq(f.key_raw, "session_id") {
+            sid_opt = cursor_opt_str(f.value)
+        } else if json_key_eq(f.key_raw, "ts") {
+            let tk = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if tk is .Number {
+                let v = f.value.as_f64() catch { std.json.Bad { .. } => -1.0 }
+                if std.f64.is_finite(v) { ts_opt = .Some(v) }
+            }
+        }
+    }
+    if !valid { return .None }
+    let .Some(sid) = sid_opt else { return .None }
+    let .Some(ts_f) = ts_opt else { return .None }
+    let ts_bits = if ts_f == 0.0 { 0u64 } else { std.f64.to_bits(ts_f) }
+    let dedup_key = "${sid}:${ts_bits}"
+    let ms_f = if ts_f > 1e12 { ts_f } else { ts_f * 1000.0 }
+    if !std.f64.is_finite(ms_f) || ms_f < -8_000_000_000_000.0 || ms_f > 8_000_000_000_000.0 { return .None }
+    let ms = std.f64.trunc(ms_f).to_i64()
+    .Some(CodexPromptRec { dedup_key, sid, ms })
+}
+
 pub fn read_codex_history_prompts(home: str) -> (bool, Map<str, Vec<i64>>) needs { std.sys.Fs } {
     let traces = std.path.join(home, "traces")
     let paths: [str; 3] = [
@@ -150,29 +175,7 @@ pub fn read_codex_history_prompts(home: str) -> (bool, Map<str, Vec<i64>>) needs
         if !ex { continue }
         let file_prompts: Vec<CodexPromptRec> = []
         let ok = for_each_line_file(hp) { line =>
-            let .Some(obj) = parse_strict_json_object(line) else { return }
-            let sid_opt: Option<str> = .None
-            let ts_opt: Option<f64> = .None
-            let cur = obj
-            while (cur.next_field() catch { std.json.Bad { .. } => .None }) is .Some(f) {
-                if json_key_eq(f.key_raw, "session_id") {
-                    sid_opt = cursor_opt_str(f.value)
-                } else if json_key_eq(f.key_raw, "ts") {
-                    let tk = f.value.kind() catch { std.json.Bad { .. } => .Null }
-                    if tk is .Number {
-                        let v = f.value.as_f64() catch { std.json.Bad { .. } => -1.0 }
-                        if std.f64.is_finite(v) { ts_opt = .Some(v) }
-                    }
-                }
-            }
-            let .Some(sid) = sid_opt else { return }
-            let .Some(ts_f) = ts_opt else { return }
-            let ts_bits = if ts_f == 0.0 { 0u64 } else { std.f64.to_bits(ts_f) }
-            let dedup_key = "${sid}:${ts_bits}"
-            let ms_f = if ts_f > 1e12 { ts_f } else { ts_f * 1000.0 }
-            if !std.f64.is_finite(ms_f) || ms_f < -8_000_000_000_000.0 || ms_f > 8_000_000_000_000.0 { return }
-            let ms = std.f64.trunc(ms_f).to_i64()
-            file_prompts.push(CodexPromptRec { dedup_key, sid, ms })
+            if parse_codex_prompt(line) is .Some(prompt) { file_prompts.push(prompt) }
         }
         if !ok {
             all_ok = false
@@ -217,7 +220,10 @@ priv fn may_have_token_usage(line: [u8]) -> bool {
 
 priv fn scan_codex_line_into(line: [u8], mut latest: Option<CodexTokenSplit>) {
     if !may_have_token_usage(line) { return }
-    let .Some(obj) = parse_strict_json_object(line) else { return }
+    with_strict_json_object(line) { obj => scan_codex_object_into(obj, mut latest) }
+}
+
+priv fn scan_codex_object_into(obj: std.json.Cursor, mut latest: Option<CodexTokenSplit>) {
     let payload = obj.field("payload") catch { std.json.Bad { .. } => return }
     let info = payload.field("info") catch { std.json.Bad { .. } => return }
     let tc = info.field("total_token_usage") catch { std.json.Bad { .. } => return }

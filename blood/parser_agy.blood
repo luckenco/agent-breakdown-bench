@@ -81,7 +81,6 @@ priv fn process_antigravity_line(
     mut last_model: Option<str>,
     mut turns: Vec<AgyTurn>,
 ) {
-    let .Some(obj) = parse_strict_json_object(line) else { return }
     let turn_ms: Option<i64> = .None
     let raw_model: Option<str> = .None
     let in_tok: f64 = 0.0
@@ -89,8 +88,7 @@ priv fn process_antigravity_line(
     let out_tok: f64 = 0.0
     let is_user_or_planner = false
 
-    let cur = obj
-    while (cur.next_field() catch { std.json.Bad { .. } => .None }) is .Some(f) {
+    let valid = visit_json_fields(std.json.Cursor.new(line)) { f =>
         if json_key_eq(f.key_raw, "created_at") {
             if cursor_opt_str(f.value) is .Some(s) {
                 turn_ms = parse_iso_to_ms_in_tz(s, tz)
@@ -129,6 +127,7 @@ priv fn process_antigravity_line(
         }
     }
 
+    if !valid { return }
     if started_ms is .None && turn_ms is .Some(ms) {
         started_ms = .Some(ms)
     }

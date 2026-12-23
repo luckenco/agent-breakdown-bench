@@ -8,19 +8,35 @@ pub fn json_key_eq(raw: [u8], want: str) -> bool {
     std.json.key_eq(raw, want)
 }
 
-/// Strictly parse and validate a complete RFC 8259 JSON object with no trailing tokens.
-/// Rejects truncated JSON (`{`, `{"a":1`) and trailing garbage (`{"a":1} junk`).
-pub fn parse_strict_json_object(bytes: [u8]) -> Option<std.json.Cursor> {
-    let c = std.json.Cursor.new(bytes)
-    let is_obj: bool = {
-        let doc = c.next_doc() catch { std.json.Bad { .. } => return .None }
-        let .Some(obj) = doc else { return .None }
-        let k = obj.kind() catch { std.json.Bad { .. } => return .None }
-        k is .Object
+/// Validate while extracting fields. Only commit the record if the whole object succeeds:
+/// next_field validates each value and the closing brace, at_end rejects trailing tokens.
+@inline(always)
+pub fn visit_json_fields(
+    obj: std.json.Cursor,
+    visit: |std.json.Field| -> () from { visit },
+) -> bool {
+    let cur = obj
+    while (cur.next_field() catch { std.json.Bad { .. } => return false }) is .Some(field) {
+        visit(field)
     }
-    if !is_obj { return .None }
-    if !c.at_end() { return .None }
-    .Some(std.json.Cursor.new(bytes))
+    cur.at_end()
+}
+
+/// For random access or callers that need validation before the first field (pricing),
+/// keep the bounded, already validated cursor returned by next_doc.
+pub fn with_strict_json_object(
+    bytes: [u8],
+    visit: |std.json.Cursor| -> () from { visit },
+) {
+    let c = std.json.Cursor.new(bytes)
+    let doc = c.next_doc() catch { std.json.Bad { .. } => return }
+    let .Some(obj) = doc else { return }
+    let k = obj.kind() catch { std.json.Bad { .. } => return }
+    if !(k is .Object) { return }
+    // obj borrows c, so check the tail from its validated span rather than advancing c.
+    let raw = obj.raw() catch { std.json.Bad { .. } => return }
+    let end = std.json.skip_ws(bytes, 0) + raw.len
+    if std.json.skip_ws(bytes, end) == bytes.len { visit(obj) }
 }
 
 /// Stat a path distinguishing genuine absence (`NotFound`/`NotDir` -> `(true, .None)`) from

@@ -177,8 +177,8 @@ priv fn parse_cost_obj(c: std.json.Cursor) -> Option<PriceRate> {
     .Some(PriceRate { input: inp, output: out, cache_read: cr, cache_write: cw, tiers: move tiers })
 }
 
-priv fn overlay_pricing_json(mut rates: Map<str, PriceRate>, bytes: [u8]) {
-    let .Some(root) = parse_strict_json_object(bytes) else { return }
+priv fn overlay_pricing_object(mut rates: Map<str, PriceRate>, obj: std.json.Cursor) {
+    let root = obj
     while (root.next_field() catch { std.json.Bad { .. } => .None }) is .Some(gf) {
         let gk = gf.value.kind() catch { std.json.Bad { .. } => .Null }
         if !(gk is .Object) { continue }
@@ -245,7 +245,7 @@ pub fn load_pricing_catalog(home: str) -> PricingCatalog needs { std.sys.Fs, std
         let full = std.path.join(dir, names[i])
         let ok = try { std.sys.Fs.read_into(full, mut buf)?; true } catch { std.sys.IoError { .. } => false }
         if ok {
-            overlay_pricing_json(mut cat.rates, buf.view_of())
+            with_strict_json_object(buf.view_of()) { obj => overlay_pricing_object(mut cat.rates, obj) }
         }
     }
     cat

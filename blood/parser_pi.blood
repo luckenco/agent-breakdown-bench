@@ -171,12 +171,9 @@ priv struct PiObjFields {
     pub has_details: bool = false
 }
 
-priv fn parse_pi_obj_fields(c: std.json.Cursor, tz: time.TimeZone) -> PiObjFields {
+priv fn parse_pi_obj_fields(c: std.json.Cursor, tz: time.TimeZone) -> Option<PiObjFields> {
     let out = PiObjFields {}
-    let k = c.kind() catch { std.json.Bad { .. } => return out }
-    if !(k is .Object) { return out }
-    let cur = c
-    while (cur.next_field() catch { std.json.Bad { .. } => .None }) is .Some(f) {
+    let valid = visit_json_fields(c) { f =>
         if json_key_eq(f.key_raw, "type") {
             out.entry_type = cursor_opt_str(f.value)
         } else if json_key_eq(f.key_raw, "id") {
@@ -221,7 +218,7 @@ priv fn parse_pi_obj_fields(c: std.json.Cursor, tz: time.TimeZone) -> PiObjField
             }
         }
     }
-    out
+    if valid { .Some(move out) } else { .None }
 }
 
 priv fn effective_provider(f: PiObjFields) -> Option<str> {
@@ -355,8 +352,8 @@ priv fn process_pi_line(
     mut model_change_models: Vec<str>,
     mut events: Vec<PiEntryEvent>,
 ) {
-    let .Some(obj) = parse_strict_json_object(line) else { return }
-    let f = parse_pi_obj_fields(obj, tz)
+    let obj = std.json.Cursor.new(line)
+    let .Some(f) = parse_pi_obj_fields(obj, tz) else { return }
 
     if started_ms is .None {
         if f.entry_type is .Some(t) && t == "session" {
@@ -434,9 +431,7 @@ priv fn process_pi_line(
                 if !(rk is .Array) { continue }
                 let rarr = df.value
                 while (rarr.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(child_c) {
-                    let ck = child_c.kind() catch { std.json.Bad { .. } => .Null }
-                    if !(ck is .Object) { continue }
-                    let cf = parse_pi_obj_fields(child_c, tz)
+                    let .Some(cf) = parse_pi_obj_fields(child_c, tz) else { continue }
                     let cmk = match model_key_from_parts(effective_provider(cf), opt_or(effective_model(cf), effective_model_id(cf))) {
                         .Some(k) => k
                         .None => "subagent/unknown"
@@ -451,9 +446,7 @@ priv fn process_pi_line(
                             if mk_k is .Array {
                                 let marr = chf.value
                                 while (marr.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(cm_c) {
-                                    let cmk_kind = cm_c.kind() catch { std.json.Bad { .. } => .Null }
-                                    if !(cmk_kind is .Object) { continue }
-                                    let cmf = parse_pi_obj_fields(cm_c, tz)
+                                    let .Some(cmf) = parse_pi_obj_fields(cm_c, tz) else { continue }
                                     let _ = record_pi_message_ev(
                                         cmf, harness, .Some(cmk.clone()), current_model, true,
                                         fallback_ms, started_ms, tz, pricing, mut ev,
@@ -468,9 +461,7 @@ priv fn process_pi_line(
                             if uk_k is .Array {
                                 let uarr = chf.value
                                 while (uarr.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(cu_c) {
-                                    let cuk_kind = cu_c.kind() catch { std.json.Bad { .. } => .Null }
-                                    if !(cuk_kind is .Object) { continue }
-                                    let cuf = parse_pi_obj_fields(cu_c, tz)
+                                    let .Some(cuf) = parse_pi_obj_fields(cu_c, tz) else { continue }
                                     let _ = record_pi_usage_ev(
                                         cuf, harness, .Some(cmk.clone()), current_model,
                                         fallback_ms, started_ms, tz, pricing, mut ev,
