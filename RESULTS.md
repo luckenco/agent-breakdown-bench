@@ -1,6 +1,6 @@
 # Benchmark & Hillclimb Results
 
-- **Updated**: `2026-12-23T20:21:39.840594+00:00`
+- **Updated**: `2026-12-23T20:26:30.774325+00:00`
 - **Score formula** (lower is better, scale-invariant geomean): `sqrt(cold_1y_ms * warm_1y_ascii_ms)`
 
 ## Scoreboard
@@ -15,7 +15,7 @@
 | Target | Rounds Run | Kept | API-eq Spend | LLM Time | Build Time | Bench Time | Total Tokens |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `rust` | 21 | 8 | $25.00 | 7453.9s | 1.2s | 175.6s | 15,060,149 |
-| `blood` | 1 | 1 | $1.18 | 192.4s | 0.1s | 15.4s | 851,975 |
+| `blood` | 2 | 2 | $2.43 | 469.0s | 0.2s | 29.4s | 1,766,689 |
 
 ## Rust Hillclimb Rounds
 
@@ -48,3 +48,4 @@
 | Round | Status | Score | Cold 1y | Warm 1y | wRSS | Round $ | Cum $ | Summary |
 | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
 | 1 | KEEP | 224.60 | 1170.2 ms | 43.1 ms | 25.4 M | $1.18 | $1.18 | Replaced double-parsed JSON caching with checksummed binary bind.Pack serialization directly into the cache index, preserving leaf-file stat validation. |
+| 2 | KEEP | 151.57 | 1126.3 ms | 20.4 ms | 28.7 M | $1.25 | $2.43 | Parallelized cross-harness leaf-file discovery and Codex rollout stat validation while preserving deterministic ordering and cache invalidation. |

@@ -89,6 +89,12 @@ pub fn cache_file_path(home: str) -> str needs { std.sys.Env } {
     "${base}/agent-breakdown-blood-tui/cache-v1.bin"
 }
 
+pub fn stat_file_key(path: str) -> (bool, Option<CachedFileKey>) needs { std.sys.Fs } {
+    let (ok, st_opt) = stat_checked(path)
+    let .Some(st) = st_opt else { return (ok, .None) }
+    (true, .Some(CachedFileKey { path: path.clone(), mtime_ns: st.modified.ns, size: st.len }))
+}
+
 /// Stat every path in `paths`, returning `(all_ok, keys)`.
 /// Genuine `NotFound`/`NotDir` omits the path cleanly with `all_ok = true`; any other I/O error
 /// sets `all_ok = false` so callers never cache an incomplete dependency stamp as absent.
@@ -96,18 +102,9 @@ pub fn stat_file_keys(paths: [str]) -> (bool, Vec<CachedFileKey>) needs { std.sy
     let out: Vec<CachedFileKey> = []
     let all_ok = true
     for i in 0..paths.len {
-        let p = paths[i]
-        let (ok, st_opt) = stat_checked(p)
-        if !ok {
-            all_ok = false
-            continue
-        }
-        let .Some(st) = st_opt else { continue }
-        out.push(CachedFileKey {
-            path: p.clone(),
-            mtime_ns: st.modified.ns,
-            size: st.len,
-        })
+        let (ok, key) = stat_file_key(paths[i])
+        if !ok { all_ok = false }
+        if move key is .Some(k) { out.push(k) }
     }
     (all_ok, move out)
 }

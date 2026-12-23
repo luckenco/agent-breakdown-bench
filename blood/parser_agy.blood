@@ -13,7 +13,7 @@ pub fn collect_antigravity_transcripts(
     home: str,
     tz: time.TimeZone,
     start_cutoff_day: i64,
-) -> (bool, Vec<(str, FileEntryMeta)>) needs { std.sys.Fs } {
+) -> (bool, Vec<CachedFileKey>) needs { std.sys.Fs } {
     let traces = std.path.join(home, "traces")
     let roots: [str; 4] = [
         "${home}/.gemini/antigravity-cli/brain",
@@ -21,7 +21,7 @@ pub fn collect_antigravity_transcripts(
         "${traces}/antigravity-cli/transcripts",
         "${traces}/antigravity/transcripts",
     ]
-    let out: Vec<(str, FileEntryMeta)> = []
+    let out: Vec<CachedFileKey> = []
     let seen_convs: Set<str> = Set.new()
     let all_ok = true
 
@@ -42,7 +42,7 @@ pub fn collect_antigravity_transcripts(
         }
         for i in 0..dirs.len() {
             if !(dirs[i].kind is .Dir) { continue }
-            let conv_id = dirs[i].name.clone()
+            let conv_id = dirs[i].name
             let cands: [str; 4] = [
                 "${root}/${conv_id}/.system_generated/logs/transcript_full.jsonl",
                 "${root}/${conv_id}/.system_generated/logs/transcript.jsonl",
@@ -60,11 +60,11 @@ pub fn collect_antigravity_transcripts(
                 let day = timestamp_to_local_day_num(tz, st.modified)
                 if day >= start_cutoff_day {
                     if seen_convs.insert(conv_id.clone()) {
-                        out.push((conv_id.clone(), FileEntryMeta {
+                        out.push(CachedFileKey {
                             path: cand.clone(),
                             mtime_ns: st.modified.ns,
                             size: st.len,
-                        }))
+                        })
                     }
                 }
                 break

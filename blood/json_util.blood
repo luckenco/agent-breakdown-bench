@@ -3,12 +3,6 @@ namespace agent_breakdown_blood_tui
 /// Hard per-line memory ceiling (64 MiB) for streaming JSONL/zstd scanners.
 pub const MAX_LINE_BYTES: u64 = 67_108_864
 
-pub struct FileEntryMeta {
-    pub path: str
-    pub mtime_ns: i64
-    pub size: u64
-}
-
 /// Escape-aware JSON object key comparison (handles `\uXXXX` and other RFC 8259 escapes).
 pub fn json_key_eq(raw: [u8], want: str) -> bool {
     std.json.key_eq(raw, want)
@@ -216,8 +210,8 @@ priv fn flush_final_line(
 /// Walk a directory tree in deterministic parent-before-descendant order, collecting regular files
 /// matching `.jsonl` or `.jsonl.zst` whose local mtime day is `>= start_cutoff_day`.
 /// Returns `(all_ok, files)` where `all_ok` is `false` if any non-`NotFound` directory/stat error occurred.
-pub fn walk_jsonl_files(root: str, tz: time.TimeZone, start_cutoff_day: i64) -> (bool, Vec<FileEntryMeta>) needs { std.sys.Fs } {
-    let out: Vec<FileEntryMeta> = []
+pub fn walk_jsonl_files(root: str, tz: time.TimeZone, start_cutoff_day: i64) -> (bool, Vec<CachedFileKey>) needs { std.sys.Fs } {
+    let out: Vec<CachedFileKey> = []
     let (root_ok, root_ex) = fs_exists_checked(root)
     if !root_ok { return (false, out) }
     if !root_ex { return (true, out) }
@@ -258,7 +252,7 @@ pub fn walk_jsonl_files(root: str, tz: time.TimeZone, start_cutoff_day: i64) -> 
             let .Some(st) = st_opt else { continue }
             let day = timestamp_to_local_day_num(tz, st.modified)
             if day >= start_cutoff_day {
-                out.push(FileEntryMeta {
+                out.push(CachedFileKey {
                     path: full,
                     mtime_ns: st.modified.ns,
                     size: st.len,

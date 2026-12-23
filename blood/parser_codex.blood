@@ -188,21 +188,16 @@ pub fn read_codex_history_prompts(home: str) -> (bool, Map<str, Vec<i64>>) needs
     (all_ok, move prompts_by_session)
 }
 
-pub fn resolve_codex_rollout_file(home: str, rollout_path: str) -> (bool, Option<str>) needs { std.sys.Fs } {
-    if rollout_path.is_empty() { return (true, .None) }
-    let (ok1, ex1) = fs_exists_checked(rollout_path)
-    if !ok1 { return (false, .None) }
-    if ex1 { return (true, .Some(rollout_path.clone())) }
-    let zst = "${rollout_path}.zst"
-    let (ok2, ex2) = fs_exists_checked(zst)
-    if !ok2 { return (false, .None) }
-    if ex2 { return (true, .Some(zst)) }
+/// Return the winning candidate's actual stat, falling through only on genuine absence.
+pub fn resolve_codex_rollout_file(home: str, rollout_path: str) -> Option<CachedFileKey> needs { std.sys.Fs } {
+    if rollout_path.is_empty() { return .None }
+    let (ok, plain) = stat_file_key(rollout_path)
+    if !ok || plain is .Some(_) { return plain }
+    let (zst_ok, zst) = stat_file_key("${rollout_path}.zst")
+    if !zst_ok || zst is .Some(_) { return zst }
     let base = path_basename(rollout_path)
-    let trace_zst = "${home}/traces/codex/sessions/${base}.zst"
-    let (ok3, ex3) = fs_exists_checked(trace_zst)
-    if !ok3 { return (false, .None) }
-    if ex3 { return (true, .Some(trace_zst)) }
-    (true, .None)
+    let (_, archived) = stat_file_key("${home}/traces/codex/sessions/${base}.zst")
+    archived
 }
 
 priv fn scan_codex_line_into(line: [u8], mut latest: Option<CodexTokenSplit>) {

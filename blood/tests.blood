@@ -278,20 +278,23 @@ test "warm cache replays valid sessions, rejects partial cache JSON, and evicts 
 
         let cache = empty_cache_index("utc", "fp1")
         // Cold load caches valid session
-        let s1 = load_antigravity_cached(home, tz, cat, -100_000, mut cache)
+        let (_, cold_files) = collect_antigravity_transcripts(home, tz, -100_000)
+        let s1 = load_antigravity_cached(cold_files.view_of(), tz, cat, mut cache)
         assert s1.len() == 1 && s1[0].days[0].tokens == 600
         assert cache.session_files.contains_str(fpath)
         cache.dirty = false
 
         // Warm load hits cache without marking dirty
-        let s2 = load_antigravity_cached(home, tz, cat, -100_000, mut cache)
+        let (_, warm_files) = collect_antigravity_transcripts(home, tz, -100_000)
+        let s2 = load_antigravity_cached(warm_files.view_of(), tz, cat, mut cache)
         assert s2.len() == 1 && s2[0].days[0].tokens == 600
         assert !cache.dirty
 
         // Overwrite with corrupt zstd (different size -> cache miss + failed reparse)
         let bad_bytes: Vec<u8> = [0x01u8, 0x02u8, 0x03u8]
         std.sys.Fs.write(fpath, bad_bytes)?
-        let s3 = load_antigravity_cached(home, tz, cat, -100_000, mut cache)
+        let (_, changed_files) = collect_antigravity_transcripts(home, tz, -100_000)
+        let s3 = load_antigravity_cached(changed_files.view_of(), tz, cat, mut cache)
         assert s3.is_empty()
         assert !cache.session_files.contains_str(fpath)
         assert cache.dirty
