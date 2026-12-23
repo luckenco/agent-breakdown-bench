@@ -1,6 +1,6 @@
 # Benchmark & Hillclimb Results
 
-- **Updated**: `2026-12-23T19:39:39.287146+00:00`
+- **Updated**: `2026-12-23T19:48:19.251105+00:00`
 - **Score formula** (lower is better, scale-invariant geomean): `sqrt(cold_1y_ms * warm_1y_ascii_ms)`
 
 ## Scoreboard
@@ -14,7 +14,7 @@
 
 | Target | Rounds Run | Kept | API-eq Spend | LLM Time | Build Time | Bench Time | Total Tokens |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `rust` | 14 | 5 | $17.03 | 5222.2s | 0.9s | 130.2s | 9,530,752 |
+| `rust` | 15 | 6 | $19.03 | 5734.4s | 0.9s | 137.7s | 11,350,877 |
 
 ## Rust Hillclimb Rounds
 
@@ -34,3 +34,4 @@
 | 12 | REVERT | 129.08 | 466.6 ms | 35.7 ms | 61.0 M | $0.91 | $13.61 | Replace serial cache checksums, pricing input fingerprints, and event identity hashes with SIMD-accelerated XXH3. |
 | 13 | REVERT | 128.95 | 489.5 ms | 34.0 ms | 60.8 M | $1.76 | $15.38 | Consolidated four per-group metric maps into shared counters, reducing allocations and repeated hashing during range aggregation. |
 | 14 | KEEP | 94.54 | 463.3 ms | 19.3 ms | 14.1 M | $1.65 | $17.03 | Cache an ordered daily activity index across all six harnesses, bypassing event replay on warm startup while retaining real leaf-file, database, WAL, timezone, and pricing validation. |
+| 15 | KEEP | 81.57 | 463.7 ms | 14.3 ms | 14.8 M | $2.00 | $19.03 | Parallelized directory traversal and leaf-file stat validation within Pi, OMP, Claude, and Antigravity while preserving deterministic discovery order and duplicate precedence. |

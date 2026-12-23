@@ -7,6 +7,8 @@ pub mod pi;
 
 use crate::cache::{DbStamp, FileStamp};
 use crate::model::{day_key_from_epoch_ms, DayKey};
+use rayon::iter::walk_tree_prefix;
+use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -77,56 +79,57 @@ pub struct ScanStatus {
     pub failed: bool,
 }
 
-/// Pi, OMP and Claude use the first eligible file per stem. Visit roots in
-/// priority order, then sorted parent files before sorted subdirectories.
-pub fn session_files(roots: &[PathBuf], start_cutoff_day: DayKey) -> Vec<WalkedFile> {
-    let mut seen_stems = HashSet::new();
-    let mut out = Vec::new();
-    let mut stack: Vec<_> = roots.iter().rev().cloned().collect();
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
+// Variant order puts all parent files before any of the subdirectories.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum SessionPath {
+    File(PathBuf),
+    Dir(PathBuf),
+}
+
+fn session_children(node: &SessionPath) -> Vec<SessionPath> {
+    let mut children = Vec::new();
+    let SessionPath::Dir(dir) = node else {
+        return children;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return children;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
             continue;
         };
-        let mut dir_files = Vec::new();
-        let mut subdirs = Vec::new();
-        for entry in entries.flatten() {
+        if ft.is_dir() {
+            children.push(SessionPath::Dir(entry.path()));
+        } else if ft.is_file() {
             let path = entry.path();
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_dir() {
-                subdirs.push(path);
-                continue;
-            }
-            if !ft.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !name.ends_with(".jsonl") && !name.ends_with(".jsonl.zst") {
-                continue;
-            }
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            let stamp = stamp_from_meta(&meta);
-            if let Some(dk) = stamp_day_key(stamp) {
-                if dk >= start_cutoff_day {
-                    dir_files.push(WalkedFile { path, stamp });
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                if name.ends_with(".jsonl") || name.ends_with(".jsonl.zst") {
+                    children.push(SessionPath::File(path));
                 }
             }
         }
-        dir_files.sort_by(|a, b| a.path.cmp(&b.path));
-        out.extend(dir_files.into_iter().filter(|file| {
-            seen_stems.insert(canonical_session_stem(&file.path).to_owned())
-        }));
-        subdirs.sort();
-        for sd in subdirs.into_iter().rev() {
-            stack.push(sd);
-        }
     }
-    out
+    children.sort_unstable();
+    children
+}
+
+/// Walk and stat in parallel, but choose the first eligible copy of each
+/// session only after collecting in root priority and depth-first order.
+pub fn session_files(roots: &[PathBuf], start_cutoff_day: DayKey) -> Vec<WalkedFile> {
+    let mut files: Vec<_> = roots
+        .par_iter()
+        .flat_map(|root| walk_tree_prefix(SessionPath::Dir(root.clone()), session_children))
+        .filter_map(|node| {
+            let SessionPath::File(path) = node else {
+                return None;
+            };
+            let file = WalkedFile::stat(path)?;
+            (stamp_day_key(file.stamp)? >= start_cutoff_day).then_some(file)
+        })
+        .collect();
+    let mut seen_stems = HashSet::with_capacity(files.len());
+    files.retain(|file| seen_stems.insert(canonical_session_stem(&file.path).to_owned()));
+    files
 }
 
 fn canonical_session_stem(path: &Path) -> &str {

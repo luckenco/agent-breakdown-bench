@@ -191,6 +191,36 @@ fn omp_discovery_preserves_root_and_parent_precedence_after_deletions() {
 }
 
 #[test]
+fn session_walk_orders_siblings_and_prefers_first_eligible_stem() {
+    let dir = temp_dir("session-order");
+    fs::create_dir_all(dir.join("a/nested")).unwrap();
+    fs::create_dir_all(dir.join("b")).unwrap();
+    for name in [
+        "b/same.jsonl",
+        "b/old.jsonl",
+        "a/nested/same.jsonl.zst",
+        "a/old.jsonl",
+        "a/z.jsonl.zst",
+        "a/z.jsonl",
+        "root.jsonl",
+    ] {
+        fs::write(dir.join(name), b"").unwrap();
+    }
+    filetime_set(&dir.join("a/old.jsonl"), SystemTime::UNIX_EPOCH);
+    let files = session_files(std::slice::from_ref(&dir), 20000101);
+    let paths: Vec<_> = files
+        .iter()
+        .map(|f| f.path.strip_prefix(&dir).unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        ["root.jsonl", "a/z.jsonl", "a/nested/same.jsonl.zst", "b/old.jsonl"]
+            .map(std::path::Path::new)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn pi_subagent_children_not_dropped_by_parent_hash() {
     let dir = temp_dir("pi-subagent");
     let today = today_local();

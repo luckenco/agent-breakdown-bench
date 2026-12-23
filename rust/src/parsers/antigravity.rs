@@ -2,7 +2,7 @@ use crate::cache::CachedSessionFile;
 use crate::model::{day_key_from_rfc3339, DayKey, Harness, SessionRecord};
 use crate::parsers::json::project;
 use crate::parsers::{
-    file_stamp, for_each_line_bytes, has_unicode_escape, stamp_day_key, ScanStatus, WalkedFile,
+    for_each_line_bytes, has_unicode_escape, stamp_day_key, ScanStatus, WalkedFile,
 };
 use crate::pricing::PricingCatalog;
 use memchr::memmem;
@@ -34,38 +34,39 @@ pub fn transcript_files(roots: &[PathBuf], start_cutoff_day: DayKey) -> Vec<Walk
             .collect();
         dir_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-        for (conv_id, conv_dir) in dir_entries {
-            // Prefer compact transcript.jsonl when transcript_full.jsonl is absent or not newer
-            // (verified 100% identical usage fields on 670/670 conversations, ~54% smaller on disk),
-            // guarding against stale/truncated compact transcripts.
-            let logs_dir = conv_dir.join(".system_generated/logs");
-            let compact = logs_dir.join("transcript.jsonl");
-            let full = logs_dir.join("transcript_full.jsonl");
-            let zst_full = conv_dir.join("transcript_full.jsonl.zst");
-            let plain_full = conv_dir.join("transcript_full.jsonl");
-
-            let chosen = match (file_stamp(&compact), file_stamp(&full)) {
-                (Some(cs), Some(fs)) if cs.size > 0 && cs.mtime_nanos.saturating_add(2_000_000_000) >= fs.mtime_nanos => {
-                    Some((compact, cs))
-                }
-                (_, Some(fs)) => Some((full, fs)),
-                (Some(cs), None) if cs.size > 0 => Some((compact, cs)),
-                _ => file_stamp(&zst_full)
-                    .map(|s| (zst_full, s))
-                    .or_else(|| file_stamp(&plain_full).map(|s| (plain_full, s))),
-            };
-
-            if let Some((cand, stamp)) = chosen {
-                if let Some(dk) = stamp_day_key(stamp) {
-                    if dk >= start_cutoff_day && seen_convs.insert(conv_id) {
-                        ordered.push(WalkedFile { path: cand, stamp });
-                    }
-                }
+        let candidates: Vec<_> = dir_entries
+            .into_par_iter()
+            .filter_map(|(id, dir)| {
+                let file = preferred_transcript(&dir)?;
+                (stamp_day_key(file.stamp)? >= start_cutoff_day).then_some((id, file))
+            })
+            .collect();
+        for (id, file) in candidates {
+            if seen_convs.insert(id) {
+                ordered.push(file);
             }
         }
     }
 
     ordered
+}
+
+fn preferred_transcript(dir: &Path) -> Option<WalkedFile> {
+    let logs = dir.join(".system_generated/logs");
+    let compact = WalkedFile::stat(logs.join("transcript.jsonl")).filter(|f| f.stamp.size > 0);
+    let full = WalkedFile::stat(logs.join("transcript_full.jsonl"));
+    // A compact transcript may trail the full log by up to two seconds.
+    match (compact, full) {
+        (Some(c), Some(f))
+            if c.stamp.mtime_nanos.saturating_add(2_000_000_000) >= f.stamp.mtime_nanos =>
+        {
+            Some(c)
+        }
+        (_, Some(f)) => Some(f),
+        (Some(c), None) => Some(c),
+        _ => WalkedFile::stat(dir.join("transcript_full.jsonl.zst"))
+            .or_else(|| WalkedFile::stat(dir.join("transcript_full.jsonl"))),
+    }
 }
 
 pub fn parse_antigravity(
