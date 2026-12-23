@@ -107,7 +107,7 @@ priv fn accumulate_session_into_range(mut range: RangeData, session: SessionData
     }
 
     for i in 0..session.days.len() {
-        let act = session.days[i].clone()
+        let act = session.days[i]
         if act.day_num < range.start_day_num || act.day_num > end_day_num { continue }
         let di = (act.day_num - range.start_day_num).to_u64()
         range.total_messages = sat_add_u64(range.total_messages, act.messages)
@@ -134,7 +134,7 @@ priv fn accumulate_session_into_range(mut range: RangeData, session: SessionData
             }
             .Model => {
                 for j in 0..act.by_model.len() {
-                    let bm = act.by_model[j].clone()
+                    let bm = act.by_model[j]
                     if bm.messages > 0 {
                         add_u64_map(mut range.days[di].messages_by_key, bm.model, bm.messages)
                         add_u64_map(mut range.group_messages, bm.model, bm.messages)

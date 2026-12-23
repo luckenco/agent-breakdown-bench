@@ -598,33 +598,30 @@ pub fn parse_pi_bytes_events(
 }
 
 /// Merge parsed Pi/OMP files in order with exact cross-file `seen_entries` deduplication.
-pub fn merge_pi_parsed_files(files: [PiParsedFile]) -> Vec<SessionData> {
+pub fn merge_pi_parsed_files(move files: Vec<PiParsedFile>) -> Vec<SessionData> {
     let seen_entries: Set<str> = Set.new()
-    let out: Vec<SessionData> = []
+    let out: Vec<SessionData> = Vec.with_capacity(files.len())
 
-    for i in 0..files.len {
-        let models_used: Vec<str> = []
+    for file in move files {
+        let models_used = move file.model_change_models
         let days: Vec<DayActivity> = []
-        for m in 0..files[i].model_change_models.len() {
-            session_add_model_used(mut models_used, files[i].model_change_models[m])
-        }
-        for e in 0..files[i].events.len() {
-            if files[i].events[e].ident is .Some(ident) {
-                if !seen_entries.insert(ident.clone()) { continue }
+        for ev in move file.events {
+            if move ev.ident is .Some(ident) {
+                if !seen_entries.insert(ident) { continue }
             }
-            if !files[i].valid { continue }
-            for m in 0..files[i].events[e].models.len() {
-                session_add_model_used(mut models_used, files[i].events[e].models[m])
+            if !file.valid { continue }
+            for model in ev.models {
+                session_add_model_used(mut models_used, model)
             }
-            for k in 0..files[i].events[e].metrics.len() {
-                let (dnum, mk, msg_d, tok_d, cost_d) = files[i].events[e].metrics[k].clone()
+            for metric in move ev.metrics {
+                let (dnum, mk, msg_d, tok_d, cost_d) = move metric
                 session_add_activity(mut days, dnum, mk, msg_d, tok_d, cost_d)
             }
         }
-        if !files[i].valid { continue }
+        if !file.valid { continue }
         out.push(SessionData {
-            harness: files[i].harness.clone(),
-            start_day_num: files[i].start_day_num,
+            harness: move file.harness,
+            start_day_num: file.start_day_num,
             models_used: move models_used,
             days: move days,
         })
@@ -643,5 +640,5 @@ pub fn parse_pi_bytes(
     let pf = parse_pi_bytes_events(harness, basename, data, tz, pricing)
     if !pf.valid { return .None }
     let merged = merge_pi_parsed_files([pf])
-    if merged.is_empty() { .None } else { .Some(merged[0].clone()) }
+    merged.try_remove(0)
 }

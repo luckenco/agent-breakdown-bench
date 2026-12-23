@@ -308,7 +308,7 @@ pub fn build_codex_sessions(
 ) -> Vec<SessionData> {
     let sessions: Vec<SessionData> = []
     for i in 0..threads.len {
-        let th = threads[i].clone()
+        let th = threads[i]
         let end_ms = if th.updated_ms > th.created_ms { th.updated_ms } else { th.created_ms }
         let end_day = ms_to_local_day_num(tz, end_ms)
         let has_prompts = prompts_by_session.contains_str(th.id)

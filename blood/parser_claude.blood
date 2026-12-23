@@ -257,7 +257,7 @@ pub fn parse_claude_bytes(
 }
 
 /// Merge per-file parsed Claude records with cross-file dedup on `seen_assistant_ids` and `seen_user_keys`.
-pub fn merge_claude_parsed_files(files: [ClaudeParsedFile]) -> Vec<SessionData> {
+pub fn merge_claude_parsed_files(files: [view ClaudeParsedFile]) -> Vec<SessionData> {
     let seen_assistant_ids: Set<str> = Set.new()
     let seen_user_keys: Set<str> = Set.new()
     let sessions: Vec<SessionData> = []
@@ -269,15 +269,15 @@ pub fn merge_claude_parsed_files(files: [ClaudeParsedFile]) -> Vec<SessionData> 
         let fb_model = files[i].fallback_model
 
         for j in 0..files[i].assistants.len() {
-            let rec = files[i].assistants[j].clone()
-            if !seen_assistant_ids.insert(rec.msg_id) { continue }
+            let rec = files[i].assistants[j]
+            if !seen_assistant_ids.insert(rec.msg_id.clone()) { continue }
             session_add_model_used(mut models_used, rec.model_key)
             session_add_activity(mut days, rec.day_num, rec.model_key, 1, rec.tokens, rec.cost)
         }
 
         for j in 0..files[i].users.len() {
-            let urec = files[i].users[j].clone()
-            if !seen_user_keys.insert(urec.u_key) { continue }
+            let urec = files[i].users[j]
+            if !seen_user_keys.insert(urec.u_key.clone()) { continue }
             session_add_model_used(mut models_used, fb_model)
             session_add_activity(mut days, urec.day_num, fb_model, 1, 0, 0.0)
         }
