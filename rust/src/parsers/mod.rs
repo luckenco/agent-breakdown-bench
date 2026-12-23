@@ -8,6 +8,7 @@ pub mod pi;
 use crate::cache::{DbStamp, FileStamp};
 use crate::model::{day_key_from_epoch_ms, DayKey};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -56,25 +57,18 @@ pub fn stamp_day_key(stamp: FileStamp) -> Option<DayKey> {
     day_key_from_epoch_ms(ms)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct WalkedFile {
     pub path: PathBuf,
     pub stamp: FileStamp,
 }
 
-/// Walks `root` returning files ending with any suffix in `suffixes` whose local mtime day
-/// is `>= start_cutoff_day`. Traverses parent-directory files before descending into
-/// subdirectories, sorted deterministically by name within each directory.
-pub fn walk_matching_files(
-    root: &Path,
-    start_cutoff_day: DayKey,
-    suffixes: &[&str],
-) -> Vec<WalkedFile> {
+/// Pi, OMP and Claude use the first eligible file per stem. Visit roots in
+/// priority order, then sorted parent files before sorted subdirectories.
+pub fn session_files(roots: &[PathBuf], start_cutoff_day: DayKey) -> Vec<WalkedFile> {
+    let mut seen_stems = HashSet::new();
     let mut out = Vec::new();
-    if !root.exists() {
-        return out;
-    }
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack: Vec<_> = roots.iter().rev().cloned().collect();
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -96,7 +90,7 @@ pub fn walk_matching_files(
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if !suffixes.iter().any(|sfx| name.ends_with(sfx)) {
+            if !name.ends_with(".jsonl") && !name.ends_with(".jsonl.zst") {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -110,7 +104,9 @@ pub fn walk_matching_files(
             }
         }
         dir_files.sort_by(|a, b| a.path.cmp(&b.path));
-        out.extend(dir_files);
+        out.extend(dir_files.into_iter().filter(|file| {
+            seen_stems.insert(canonical_session_stem(&file.path).to_owned())
+        }));
         subdirs.sort();
         for sd in subdirs.into_iter().rev() {
             stack.push(sd);
@@ -119,18 +115,11 @@ pub fn walk_matching_files(
     out
 }
 
-pub fn canonical_session_stem(path: &Path) -> String {
-    let base = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
-    if let Some(s) = base.strip_suffix(".jsonl.zst") {
-        s.to_string()
-    } else if let Some(s) = base.strip_suffix(".jsonl") {
-        s.to_string()
-    } else {
-        base.to_string()
-    }
+fn canonical_session_stem(path: &Path) -> &str {
+    let base = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+    base.strip_suffix(".jsonl.zst")
+        .or_else(|| base.strip_suffix(".jsonl"))
+        .unwrap_or(base)
 }
 
 const MAX_LINE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB safety cap per line

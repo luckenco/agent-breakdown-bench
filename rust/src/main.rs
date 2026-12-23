@@ -15,54 +15,30 @@ use cache::AppCache;
 use chrono::Duration;
 use cli::{metric_from_idx, parse_args};
 use model::{
-    day_key_from_date, today_local, tz_fingerprint, Harness, SessionRecord, MAX_RANGE_DAYS,
+    day_key_from_date, today_local, tz_fingerprint, DayKey, Harness, SessionRecord, MAX_RANGE_DAYS,
     RANGE_DAYS,
 };
-use parsers::{antigravity, claude, codex, opencode, pi};
+use parsers::{antigravity, claude, codex, opencode, pi, session_files};
 use pricing::{home_dir, traces_root, PricingCatalog};
+use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::time::Instant;
 
 fn load_sessions(sessions_dir: Option<&PathBuf>) -> (chrono::NaiveDate, Vec<SessionRecord>, f64) {
     let t0 = Instant::now();
-    let tz_fp = tz_fingerprint();
-    let (pricing, mut cache) = if sessions_dir.is_some() {
-        let pricing = PricingCatalog::load();
-        let cache = AppCache::empty(pricing.fingerprint, tz_fp);
-        (pricing, cache)
+    let today = today_local();
+    let start_cutoff_day = day_key_from_date(today - Duration::days(MAX_RANGE_DAYS - 1));
+    let sessions = if let Some(dir) = sessions_dir {
+        let files = session_files(std::slice::from_ref(dir), start_cutoff_day);
+        pi::parse_pi_family(Harness::Pi, &files, &PricingCatalog::load(), &mut HashMap::new()).0
     } else {
-        let pricing = PricingCatalog::load_cached();
-        let cache = AppCache::load(pricing.fingerprint, tz_fp);
-        (pricing, cache)
+        load_all_sessions(start_cutoff_day)
     };
-    let (today, sessions, dirty) = load_all_sessions(sessions_dir, &pricing, &mut cache);
-    if dirty && sessions_dir.is_none() {
-        cache.save();
-    }
     (today, sessions, t0.elapsed().as_secs_f64() * 1000.0)
 }
 
-fn load_all_sessions(
-    sessions_dir_override: Option<&PathBuf>,
-    pricing: &PricingCatalog,
-    cache: &mut AppCache,
-) -> (chrono::NaiveDate, Vec<SessionRecord>, bool) {
-    let today = today_local();
-    let start_cutoff_date = today - Duration::days(MAX_RANGE_DAYS - 1);
-    let start_cutoff_day = day_key_from_date(start_cutoff_date);
-
-    if let Some(dir) = sessions_dir_override {
-        let (sessions, dirty) = pi::parse_pi_family(
-            Harness::Pi,
-            std::slice::from_ref(dir),
-            start_cutoff_day,
-            pricing,
-            &mut cache.pi_files,
-        );
-        return (today, sessions, dirty);
-    }
-
+fn load_all_sessions(start_cutoff_day: DayKey) -> Vec<SessionRecord> {
     let home = home_dir();
     let traces = traces_root();
 
@@ -76,6 +52,23 @@ fn load_all_sessions(
     ];
     let claude_roots = [home.join(".claude/projects"), traces.join("claude/projects")];
 
+    // Discovery depends only on the cutoff, not on pricing or cached events. Keep
+    // cache I/O on the calling thread while workers enumerate and stat the leaves.
+    let mut pi_files = Vec::new();
+    let mut omp_files = Vec::new();
+    let mut claude_files = Vec::new();
+    let mut ag_files = Vec::new();
+    let (pricing, mut cache) = rayon::in_place_scope(|scope| {
+        scope.spawn(|_| pi_files = session_files(&pi_roots, start_cutoff_day));
+        scope.spawn(|_| omp_files = session_files(&omp_roots, start_cutoff_day));
+        scope.spawn(|_| claude_files = session_files(&claude_roots, start_cutoff_day));
+        scope.spawn(|_| ag_files = antigravity::transcript_files(&ag_roots, start_cutoff_day));
+
+        let pricing = PricingCatalog::load_cached();
+        let cache = AppCache::load(pricing.fingerprint, tz_fingerprint());
+        (pricing, cache)
+    });
+
     let (
         (pi_s, d_pi),
         (
@@ -86,32 +79,16 @@ fn load_all_sessions(
             ),
         ),
     ) = rayon::join(
-        || {
-            pi::parse_pi_family(
-                Harness::Pi,
-                &pi_roots,
-                start_cutoff_day,
-                pricing,
-                &mut cache.pi_files,
-            )
-        },
+        || pi::parse_pi_family(Harness::Pi, &pi_files, &pricing, &mut cache.pi_files),
         || {
             rayon::join(
-                || {
-                    pi::parse_pi_family(
-                        Harness::Omp,
-                        &omp_roots,
-                        start_cutoff_day,
-                        pricing,
-                        &mut cache.omp_files,
-                    )
-                },
+                || pi::parse_pi_family(Harness::Omp, &omp_files, &pricing, &mut cache.omp_files),
                 || {
                     rayon::join(
                         || {
                             codex::parse_codex(
                                 start_cutoff_day,
-                                pricing,
+                                &pricing,
                                 &mut cache.codex_dbs,
                                 &mut cache.codex_histories,
                                 &mut cache.codex_rollouts,
@@ -122,9 +99,8 @@ fn load_all_sessions(
                             rayon::join(
                                 || {
                                     antigravity::parse_antigravity(
-                                        &ag_roots,
-                                        start_cutoff_day,
-                                        pricing,
+                                        &ag_files,
+                                        &pricing,
                                         &mut cache.antigravity_files,
                                     )
                                 },
@@ -132,16 +108,15 @@ fn load_all_sessions(
                                     rayon::join(
                                         || {
                                             claude::parse_claude(
-                                                &claude_roots,
-                                                start_cutoff_day,
-                                                pricing,
+                                                &claude_files,
+                                                &pricing,
                                                 &mut cache.claude_files,
                                             )
                                         },
                                         || {
                                             opencode::parse_opencode(
                                                 start_cutoff_day,
-                                                pricing,
+                                                &pricing,
                                                 &mut cache.opencode_dbs,
                                             )
                                         },
@@ -155,6 +130,7 @@ fn load_all_sessions(
         },
     );
 
+    drop((pi_files, omp_files, claude_files, ag_files));
     let mut sessions = Vec::with_capacity(
         pi_s.len() + codex_s.len() + ag_s.len() + claude_s.len() + omp_s.len() + oc_s.len(),
     );
@@ -165,8 +141,10 @@ fn load_all_sessions(
     sessions.extend(omp_s);
     sessions.extend(oc_s);
 
-    let dirty = d_pi || d_omp || d_codex || d_ag || d_claude || d_oc;
-    (today, sessions, dirty)
+    if d_pi || d_omp || d_codex || d_ag || d_claude || d_oc {
+        cache.save();
+    }
+    sessions
 }
 
 fn snapshot_dimensions() -> (u16, u16) {

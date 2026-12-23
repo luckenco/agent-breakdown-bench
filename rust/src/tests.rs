@@ -1,6 +1,6 @@
 use crate::cache::{AppCache, DbStamp};
 use crate::model::{day_key_from_date, today_local, Harness};
-use crate::parsers::{antigravity, claude, codex, opencode, pi};
+use crate::parsers::{antigravity, claude, codex, opencode, pi, session_files};
 use crate::pricing::PricingCatalog;
 use std::collections::HashMap;
 use std::fs;
@@ -140,7 +140,8 @@ fn pi_nullish_fallback_unicode_escape_and_identity_replay() {
     let pricing = PricingCatalog::load();
     let mut cache = HashMap::new();
     // Cold parse
-    let (sessions_cold, dirty1) = pi::parse_pi_family(Harness::Pi, std::slice::from_ref(&dir), cutoff, &pricing, &mut cache);
+    let files = || session_files(std::slice::from_ref(&dir), cutoff);
+    let (sessions_cold, dirty1) = pi::parse_pi_family(Harness::Pi, &files(), &pricing, &mut cache);
     assert!(dirty1);
     let total_tok_cold: u64 = sessions_cold.iter().flat_map(|s| s.activity_by_day.values()).map(|a| a.tokens).sum();
     let total_cost_cold: f64 = sessions_cold.iter().flat_map(|s| s.activity_by_day.values()).map(|a| a.total_cost).sum();
@@ -148,12 +149,44 @@ fn pi_nullish_fallback_unicode_escape_and_identity_replay() {
     assert!((total_cost_cold - 0.35).abs() < 1e-9);
 
     // Warm cache replay must preserve identical cross-file dedup!
-    let (sessions_warm, dirty2) = pi::parse_pi_family(Harness::Pi, std::slice::from_ref(&dir), cutoff, &pricing, &mut cache);
+    let (sessions_warm, dirty2) = pi::parse_pi_family(Harness::Pi, &files(), &pricing, &mut cache);
     assert!(!dirty2);
     let total_tok_warm: u64 = sessions_warm.iter().flat_map(|s| s.activity_by_day.values()).map(|a| a.tokens).sum();
     assert_eq!(total_tok_warm, 700);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn omp_discovery_preserves_root_and_parent_precedence_after_deletions() {
+    let dir = temp_dir("omp-discovery");
+    let roots = [dir.join("local"), dir.join("traces")];
+    let child = roots[0].join("nested");
+    fs::create_dir_all(&child).unwrap();
+    fs::create_dir_all(&roots[1]).unwrap();
+    let name = "2026-01-02T12-00-00-000Z_same.jsonl";
+    let message = |tokens: u64| format!(r#"{{"type":"message","usage":{{"totalTokens":{tokens}}}}}"#);
+    fs::write(roots[0].join(name), message(10)).unwrap();
+    fs::write(child.join(name), message(20)).unwrap();
+    let trace = roots[1].join(format!("{name}.zst"));
+    fs::write(&trace, zstd::encode_all(message(30).as_bytes(), 1).unwrap()).unwrap();
+
+    let mut cache = HashMap::new();
+    let pricing = PricingCatalog::load();
+    let mut scan = || {
+        let files = session_files(&roots, 0);
+        let (sessions, _) = pi::parse_pi_family(Harness::Omp, &files, &pricing, &mut cache);
+        sessions.iter().flat_map(|s| s.activity_by_day.values()).map(|a| a.tokens).sum::<u64>()
+    };
+    assert_eq!(scan(), 10);
+    assert_eq!(scan(), 10);
+    fs::remove_file(roots[0].join(name)).unwrap();
+    assert_eq!(scan(), 20);
+    fs::remove_file(child.join(name)).unwrap();
+    assert_eq!(scan(), 30);
+    fs::remove_file(trace).unwrap();
+    assert_eq!(scan(), 0);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -171,7 +204,8 @@ fn pi_subagent_children_not_dropped_by_parent_hash() {
 
     let pricing = PricingCatalog::load();
     let mut cache = HashMap::new();
-    let (sessions, _) = pi::parse_pi_family(Harness::Pi, std::slice::from_ref(&dir), cutoff, &pricing, &mut cache);
+    let files = session_files(std::slice::from_ref(&dir), cutoff);
+    let (sessions, _) = pi::parse_pi_family(Harness::Pi, &files, &pricing, &mut cache);
     let act = sessions[0].activity_by_day.values().next().unwrap();
     assert_eq!(act.messages, 3); // 1 parent + 2 child messages
     assert_eq!(act.tokens, 579);
@@ -201,7 +235,8 @@ fn claude_projected_content_and_nested_leaf_changes() {
     let pricing = PricingCatalog::load();
     let mut cache = HashMap::new();
     let mut scan = || {
-        let (sessions, _) = claude::parse_claude(std::slice::from_ref(&dir), 0, &pricing, &mut cache);
+        let files = session_files(std::slice::from_ref(&dir), 0);
+        let (sessions, _) = claude::parse_claude(&files, &pricing, &mut cache);
         sessions.iter().flat_map(|s| s.activity_by_day.values()).fold(
             (0, 0), |(msgs, tokens), a| (msgs + a.messages, tokens + a.tokens),
         )
@@ -252,13 +287,14 @@ fn antigravity_prefers_fresh_compact_and_rejects_stale_compact() {
 
     let pricing = PricingCatalog::load();
     let mut cache = HashMap::new();
-    let (s_stale, _) = antigravity::parse_antigravity(std::slice::from_ref(&dir), cutoff, &pricing, &mut cache);
+    let files = || antigravity::transcript_files(std::slice::from_ref(&dir), cutoff);
+    let (s_stale, _) = antigravity::parse_antigravity(&files(), &pricing, &mut cache);
     let tok_stale: u64 = s_stale[0].activity_by_day.values().map(|a| a.tokens).sum();
     assert_eq!(tok_stale, 900, "stale compact transcript must fall back to full");
 
     // Now set compact mtime equal to full -> must prefer compact (100 tokens).
     filetime_set(&compact, now);
-    let (s_fresh, _) = antigravity::parse_antigravity(std::slice::from_ref(&dir), cutoff, &pricing, &mut cache);
+    let (s_fresh, _) = antigravity::parse_antigravity(&files(), &pricing, &mut cache);
     let tok_fresh: u64 = s_fresh[0].activity_by_day.values().map(|a| a.tokens).sum();
     assert_eq!(tok_fresh, 100, "fresh compact transcript should be preferred");
 
@@ -299,7 +335,8 @@ fn unreadable_or_corrupt_zst_evicts_stale_cache_and_is_not_cached() {
 
     let pricing = PricingCatalog::load();
     let mut cache = HashMap::new();
-    let (s1, d1) = pi::parse_pi_family(Harness::Pi, std::slice::from_ref(&dir), cutoff, &pricing, &mut cache);
+    let files = || session_files(std::slice::from_ref(&dir), cutoff);
+    let (s1, d1) = pi::parse_pi_family(Harness::Pi, &files(), &pricing, &mut cache);
     assert!(d1);
     assert_eq!(s1[0].activity_by_day.values().map(|a| a.tokens).sum::<u64>(), 300);
 
@@ -308,7 +345,7 @@ fn unreadable_or_corrupt_zst_evicts_stale_cache_and_is_not_cached() {
     fs::write(&path, b"this is not valid zstd data").unwrap();
     filetime_set(&path, later);
 
-    let (s2, d2) = pi::parse_pi_family(Harness::Pi, std::slice::from_ref(&dir), cutoff, &pricing, &mut cache);
+    let (s2, d2) = pi::parse_pi_family(Harness::Pi, &files(), &pricing, &mut cache);
     assert!(s2.is_empty(), "failed reparse must not replay stale cached entry");
     assert!(d2, "evicting stale entry marks cache dirty");
     assert!(cache.is_empty(), "corrupt zst must be evicted and not re-cached");

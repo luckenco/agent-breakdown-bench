@@ -1,7 +1,7 @@
 use crate::cache::CachedSessionFile;
 use crate::model::{day_key_from_rfc3339, DayKey, Harness, SessionRecord};
 use crate::parsers::json::project;
-use crate::parsers::{file_stamp, for_each_line_bytes, has_unicode_escape, stamp_day_key};
+use crate::parsers::{file_stamp, for_each_line_bytes, has_unicode_escape, stamp_day_key, WalkedFile};
 use crate::pricing::PricingCatalog;
 use memchr::memmem;
 use rayon::prelude::*;
@@ -11,12 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub fn parse_antigravity(
-    roots: &[PathBuf],
-    start_cutoff_day: DayKey,
-    pricing: &PricingCatalog,
-    cache: &mut HashMap<String, CachedSessionFile>,
-) -> (Vec<SessionRecord>, bool) {
+pub fn transcript_files(roots: &[PathBuf], start_cutoff_day: DayKey) -> Vec<WalkedFile> {
     let mut seen_convs = HashSet::new();
     let mut ordered = Vec::new();
 
@@ -60,20 +55,28 @@ pub fn parse_antigravity(
 
             if let Some((cand, stamp)) = chosen {
                 if let Some(dk) = stamp_day_key(stamp) {
-                    if dk >= start_cutoff_day && seen_convs.insert(conv_id.clone()) {
-                        ordered.push((cand, stamp));
+                    if dk >= start_cutoff_day && seen_convs.insert(conv_id) {
+                        ordered.push(WalkedFile { path: cand, stamp });
                     }
                 }
             }
         }
     }
 
+    ordered
+}
+
+pub fn parse_antigravity(
+    ordered: &[WalkedFile],
+    pricing: &PricingCatalog,
+    cache: &mut HashMap<String, CachedSessionFile>,
+) -> (Vec<SessionRecord>, bool) {
     let mut to_parse = Vec::new();
-    for (path, stamp) in &ordered {
-        let key = path.to_string_lossy();
-        let hit = cache.get(key.as_ref()).map(|c| c.stamp == *stamp).unwrap_or(false);
+    for wf in ordered {
+        let key = wf.path.to_string_lossy();
+        let hit = cache.get(key.as_ref()).map(|c| c.stamp == wf.stamp).unwrap_or(false);
         if !hit {
-            to_parse.push((path.clone(), *stamp));
+            to_parse.push(wf);
         }
     }
 
@@ -82,14 +85,14 @@ pub fn parse_antigravity(
     if !to_parse.is_empty() {
         let parsed: Vec<(String, Option<CachedSessionFile>)> = to_parse
             .par_iter()
-            .map(|(path, stamp)| {
-                let res = parse_single_antigravity_file(path, pricing).map(|session| {
+            .map(|wf| {
+                let res = parse_single_antigravity_file(&wf.path, pricing).map(|session| {
                     CachedSessionFile {
-                        stamp: *stamp,
+                        stamp: wf.stamp,
                         session,
                     }
                 });
-                (path.to_string_lossy().into_owned(), res)
+                (wf.path.to_string_lossy().into_owned(), res)
             })
             .collect();
         for (k, v) in parsed {
@@ -106,7 +109,7 @@ pub fn parse_antigravity(
     }
 
     let mut sessions = Vec::with_capacity(ordered.len());
-    for (path, stamp) in &ordered {
+    for WalkedFile { path, stamp } in ordered {
         let key = path.to_string_lossy();
         if failed_keys.contains(key.as_ref()) {
             continue;

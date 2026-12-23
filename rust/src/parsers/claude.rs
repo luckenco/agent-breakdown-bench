@@ -6,7 +6,7 @@ use crate::model::{
 use crate::parsers::json::{project, Object};
 use crate::parsers::{
     canonical_session_stem, first_positive_number, for_each_line_bytes, has_unicode_escape,
-    walk_matching_files,
+    WalkedFile,
 };
 use crate::pricing::PricingCatalog;
 use memchr::memmem;
@@ -15,31 +15,19 @@ use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub fn parse_claude(
-    roots: &[PathBuf],
-    start_cutoff_day: DayKey,
+    ordered_files: &[WalkedFile],
     pricing: &PricingCatalog,
     cache: &mut HashMap<String, CachedClaudeFile>,
 ) -> (Vec<SessionRecord>, bool) {
-    let mut seen_stems = HashSet::new();
-    let mut ordered_files = Vec::new();
-    for root in roots {
-        for wf in walk_matching_files(root, start_cutoff_day, &[".jsonl", ".jsonl.zst"]) {
-            let stem = canonical_session_stem(&wf.path);
-            if seen_stems.insert(stem.clone()) {
-                ordered_files.push((wf, stem));
-            }
-        }
-    }
-
     let mut to_parse = Vec::new();
-    for (wf, stem) in &ordered_files {
+    for wf in ordered_files {
         let key = wf.path.to_string_lossy();
         let hit = cache.get(key.as_ref()).map(|c| c.stamp == wf.stamp).unwrap_or(false);
         if !hit {
-            to_parse.push((wf.clone(), stem.clone()));
+            to_parse.push(wf);
         }
     }
 
@@ -48,8 +36,8 @@ pub fn parse_claude(
     if !to_parse.is_empty() {
         let parsed: Vec<(String, Option<CachedClaudeFile>)> = to_parse
             .par_iter()
-            .map(|(wf, stem)| {
-                let res = parse_single_claude_file(&wf.path, stem, wf.stamp, pricing);
+            .map(|wf| {
+                let res = parse_single_claude_file(&wf.path, wf.stamp, pricing);
                 (wf.path.to_string_lossy().into_owned(), res)
             })
             .collect();
@@ -70,7 +58,7 @@ pub fn parse_claude(
     let mut seen_user_keys: HashSet<u128> = HashSet::new();
     let mut sessions = Vec::with_capacity(ordered_files.len());
 
-    for (wf, _) in &ordered_files {
+    for wf in ordered_files {
         let key = wf.path.to_string_lossy();
         if failed_keys.contains(key.as_ref()) {
             continue;
@@ -197,10 +185,10 @@ fn has_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error
 
 fn parse_single_claude_file(
     path: &Path,
-    stem: &str,
     stamp: crate::cache::FileStamp,
     pricing: &PricingCatalog,
 ) -> Option<CachedClaudeFile> {
+    let stem = canonical_session_stem(path);
     let f_user = memmem::Finder::new(b"\"user\"");
     let f_usage = memmem::Finder::new(b"\"usage\"");
     let f_ts = memmem::Finder::new(b"\"timestamp\"");
